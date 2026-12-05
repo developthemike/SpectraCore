@@ -121,10 +121,31 @@ lose samples.
 - The [Vulkan SDK](https://vulkan.lunarg.com/) is optional. With it, its
   `glslc` compiles the shaders (a quicker first build), `--validate` finds the
   validation layers, and `vulkaninfo` and `vkcube` are at hand.
-- **RTL-SDR**: librtlsdr can come from [vcpkg](https://vcpkg.io/)
-  (`vcpkg install rtlsdr`, then configure with
-  `-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`). The
-  dongle needs the WinUSB driver, which [Zadig](https://zadig.akeo.ie/)
+- **RTL-SDR**: librtlsdr can come from a clone of [vcpkg](https://vcpkg.io/):
+  run `vcpkg install rtlsdr` in it, then configure a new build folder with
+  `-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`, where
+  `<vcpkg>` is that clone. Not `%VCPKG_ROOT%`: in a developer prompt it is
+  Visual Studio's own copy of vcpkg, which has nothing installed. CMake reads
+  the toolchain file only when a build folder is first configured, so it does
+  nothing for an existing one. In Visual Studio, add a preset for it in a
+  `CMakeUserPresets.json` next to `CMakePresets.json` (git ignores it), and
+  choose *x64 Release (vcpkg)*:
+
+  ```json
+  {
+    "version": 6,
+    "configurePresets": [
+      {
+        "name": "x64-release-vcpkg",
+        "displayName": "x64 Release (vcpkg)",
+        "inherits": "x64-release",
+        "toolchainFile": "C:/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake"
+      }
+    ]
+  }
+  ```
+
+  The dongle needs the WinUSB driver, which [Zadig](https://zadig.akeo.ie/)
   installs: *Options → List All Devices*, select *Bulk-In, Interface
   (Interface 0)*, choose *WinUSB* and *Replace Driver*.
 - **bladeRF**: Nuand's Windows installer (see their
