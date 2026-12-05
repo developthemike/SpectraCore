@@ -733,6 +733,13 @@ bool VulkanContext::format_supports(VkFormat format, VkFormatFeatureFlags featur
 
 int list_gpus()
 {
+    // GLFW looks for the Vulkan loader without needing it: ask before calling
+    // into it (on Windows the program loads it only on first use).
+    if (!glfwVulkanSupported()) {
+        std::fprintf(stderr, "No Vulkan implementation was found on this system.\n");
+        return 1;
+    }
+
     // Use the same instance extensions as the application itself: drivers (Mesa's
     // device-select layer in particular) order the devices differently once
     // they know which window system is in use, and the indices printed here

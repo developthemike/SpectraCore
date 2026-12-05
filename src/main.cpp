@@ -11,9 +11,31 @@
 #include "app/app.hpp"
 #endif
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 int main(int argc, char** argv)
 {
     using namespace spectro;
+
+#if defined(_WIN32)
+    // What is printed (transcripts among it) is UTF-8: have the console show
+    // it as such, and give the console back its code page afterwards.
+    struct ConsoleCodePage {
+        UINT previous = GetConsoleOutputCP();  // 0 without a console
+        ConsoleCodePage()
+        {
+            if (previous != 0)
+                SetConsoleOutputCP(CP_UTF8);
+        }
+        ~ConsoleCodePage()
+        {
+            if (previous != 0)
+                SetConsoleOutputCP(previous);
+        }
+    } console_code_page;
+#endif
 
     Options     options;
     std::string error;

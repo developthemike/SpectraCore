@@ -2,11 +2,12 @@
 // windowing options, and user-facing install/troubleshooting hints).
 #pragma once
 
+#include <ctime>
 #include <string>
 
 namespace spectro {
 
-enum class HostPlatform { Linux, MacOS, Other };
+enum class HostPlatform { Linux, MacOS, Windows, Other };
 
 constexpr HostPlatform current_platform()
 {
@@ -14,6 +15,8 @@ constexpr HostPlatform current_platform()
     return HostPlatform::MacOS;
 #elif defined(__linux__)
     return HostPlatform::Linux;
+#elif defined(_WIN32)
+    return HostPlatform::Windows;
 #else
     return HostPlatform::Other;
 #endif
@@ -37,9 +40,25 @@ inline std::string validate_window_platform(const std::string& requested, HostPl
 {
     if (requested.empty())
         return {};
-    if (platform == HostPlatform::MacOS && (requested == "x11" || requested == "wayland"))
-        return "--" + requested + " is only available on Linux (macOS uses Cocoa)";
+    if (requested == "x11" || requested == "wayland") {
+        if (platform == HostPlatform::MacOS)
+            return "--" + requested + " is only available on Linux (macOS uses Cocoa)";
+        if (platform == HostPlatform::Windows)
+            return "--" + requested + " is only available on Linux (Windows uses Win32)";
+    }
     return {};
+}
+
+// The local calendar time of `t` (localtime_r() / localtime_s()).
+inline std::tm local_time(std::time_t t)
+{
+    std::tm local{};
+#if defined(_WIN32)
+    localtime_s(&local, &t);
+#else
+    localtime_r(&t, &local);
+#endif
+    return local;
 }
 
 }  // namespace spectro

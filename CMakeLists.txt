@@ -1,14 +1,17 @@
 cmake_minimum_required(VERSION 3.28)
 
+# A Release build unless another is asked for.  This must come before project(),
+# which with MSVC would otherwise make it a Debug build.
+get_property(_spectro_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT _spectro_multi_config AND NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+    set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS Debug Release RelWithDebInfo MinSizeRel)
+endif()
+
 project(spectrogram
     VERSION 0.1.0
     DESCRIPTION "Real-time 3D RF spectrogram waterfall (Vulkan + bladeRF / RTL-SDR)"
     LANGUAGES C CXX)
-
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
-    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
-    set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS Debug Release RelWithDebInfo MinSizeRel)
-endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -26,6 +29,12 @@ option(SPECTRO_BUILD_TESTS   "Build the unit tests" ON)
 option(SPECTRO_NATIVE_ARCH   "Optimise for the CPU of the build machine (-march=native)" ON)
 option(SPECTRO_FETCH_MISSING "Download build dependencies that are not installed system-wide" ON)
 option(SPECTRO_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
+
+if(MSVC)
+    # Read every source file, the fetched ones too, as UTF-8 rather than in the
+    # system's code page.
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>")
+endif()
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(Dependencies)
@@ -50,6 +59,43 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
             target_compile_options(spectro_flags INTERFACE -march=native)
         endif()
     endif()
+elseif(MSVC)
+    target_compile_options(spectro_flags INTERFACE
+        /W4
+        /wd4324)  # "structure was padded due to alignment specifier": alignas(64) is on purpose
+    target_compile_definitions(spectro_flags INTERFACE
+        NOMINMAX WIN32_LEAN_AND_MEAN
+        # fopen(), getenv(), strerror() ... are used as the C++ standard has them.
+        _CRT_SECURE_NO_WARNINGS)
+    if(SPECTRO_WARNINGS_AS_ERRORS)
+        target_compile_options(spectro_flags INTERFACE /WX)
+    endif()
+    if(SPECTRO_NATIVE_ARCH AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64" AND NOT CMAKE_CROSSCOMPILING)
+        # MSVC has no -march=native: use AVX2 if this CPU and Windows support it
+        # (with the FMA and BMI instructions that /arch:AVX2 also uses).
+        try_run(SPECTRO_AVX2_RUNS SPECTRO_AVX2_COMPILES
+            SOURCE_FROM_CONTENT avx2_check.cpp [[
+#include <intrin.h>
+int main()
+{
+    int r[4];
+    __cpuid(r, 0);
+    if (r[0] < 7)
+        return 1;
+    __cpuid(r, 1);
+    const bool fma = (r[2] >> 12) & 1, osxsave = (r[2] >> 27) & 1, avx = (r[2] >> 28) & 1;
+    if (!fma || !osxsave || !avx || (_xgetbv(0) & 6) != 6)  // the OS saves the YMM registers
+        return 1;
+    __cpuidex(r, 7, 0);
+    const bool bmi1 = (r[1] >> 3) & 1, avx2 = (r[1] >> 5) & 1, bmi2 = (r[1] >> 8) & 1;
+    return bmi1 && avx2 && bmi2 ? 0 : 1;
+}
+]])
+        if(SPECTRO_AVX2_COMPILES AND SPECTRO_AVX2_RUNS EQUAL 0)
+            target_compile_options(spectro_flags INTERFACE /arch:AVX2)
+            message(STATUS "Native CPU: AVX2 (/arch:AVX2)")
+        endif()
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -60,6 +106,7 @@ add_library(spectro_core STATIC
     src/util/log.cpp
     src/util/units.cpp
     src/util/json.cpp
+    src/util/thread_util.cpp
     src/gfx/vk_portability.cpp
     src/dsp/window.cpp
     src/dsp/spectrum_engine.cpp
@@ -94,7 +141,7 @@ add_library(spectro_core STATIC
 target_include_directories(spectro_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(spectro_core
     PUBLIC  spectro_flags Threads::Threads
-    PRIVATE PkgConfig::FFTW3F)
+    PRIVATE spectro_fftw)
 if(SPECTRO_HAVE_BLADERF)
     target_sources(spectro_core PRIVATE src/radio/bladerf_source.cpp)
     target_link_libraries(spectro_core PRIVATE spectro_bladerf)
@@ -134,6 +181,11 @@ add_executable(spectrogram
     src/app/headless.cpp)
 target_link_libraries(spectrogram PRIVATE spectro_core spectro_flags)
 target_compile_definitions(spectrogram PRIVATE SPECTRO_VERSION="${PROJECT_VERSION}")
+if(MSVC)
+    # Windows: narrow strings (the command line, file names) are UTF-8, as on
+    # Linux and macOS.
+    target_sources(spectrogram PRIVATE src/app/spectrogram.manifest)
+endif()
 
 if(SPECTRO_BUILD_GUI)
     include(Shaders)
@@ -147,7 +199,7 @@ if(SPECTRO_BUILD_GUI)
         src/ui/ui.cpp
         src/ui/axes.cpp)
     target_link_libraries(spectrogram PRIVATE
-        spectro_vulkan spectro_glfw spectro_imgui ZLIB::ZLIB)
+        spectro_vulkan spectro_glfw spectro_imgui spectro_zlib)
     target_compile_definitions(spectrogram PRIVATE SPECTRO_HAVE_GUI=1 GLFW_INCLUDE_NONE)
     if(SPECTRO_HAVE_AUDIO)
         target_sources(spectrogram PRIVATE src/audio/audio_output.cpp)
@@ -191,6 +243,9 @@ if(SPECTRO_BUILD_TESTS)
         tests/test_transcribe.cpp
         tests/test_platform.cpp)
     target_link_libraries(spectro_tests PRIVATE spectro_core spectro_flags)
+    if(MSVC)
+        target_sources(spectro_tests PRIVATE src/app/spectrogram.manifest)
+    endif()
     if(SPECTRO_HAVE_WHISPER)
         # A recording of speech that comes with whisper.cpp, for a test that
         # transcribes it (with a model named by SPECTRO_WHISPER_MODEL).

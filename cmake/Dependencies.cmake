@@ -4,7 +4,7 @@
 # download a pinned, checksummed release into the build tree (never into the
 # system).  The result is always the same set of targets:
 #
-#   PkgConfig::FFTW3F   single-precision FFTW                  (required, system)
+#   spectro_fftw        single-precision FFTW                  (required)
 #   spectro_bladerf     libbladeRF                             (optional, system)
 #   spectro_rtlsdr      librtlsdr                              (optional, system)
 #   spectro_mbelib      mbelib-neo, the AMBE+2 vocoder         (optional, off by default, always fetched)
@@ -16,9 +16,13 @@
 #   spectro_glfw        GLFW 3.3+
 #   spectro_imgui       Dear ImGui + its GLFW/Vulkan backends  (always fetched)
 #   spectro_miniaudio   miniaudio, for audio output            (optional, always fetched)
-#   ZLIB::ZLIB          for PNG screenshots                    (required, system)
+#   spectro_zlib        zlib, for PNG screenshots              (required)
 #
 # plus SPECTRO_SHADER_COMPILER / SPECTRO_SHADER_COMPILER_KIND for Shaders.cmake.
+#
+# Windows has no system packages to speak of, so there FFTW, zlib, the Vulkan
+# headers, GLFW and the GLSL compiler are normally all fetched and built, and
+# Visual Studio is the only thing to install.
 
 include(FetchContent)
 
@@ -46,6 +50,35 @@ set(SPECTRO_GLSLANG_URL
     "https://github.com/KhronosGroup/glslang/archive/refs/tags/vulkan-sdk-1.4.341.0.tar.gz")
 set(SPECTRO_GLSLANG_SHA256 18cdf7d40a39001dde842c6a1338b2c9321ac5e487139b9d52b4b9c666da3c86)
 
+# FFTW's own release tarball: the git repository lacks the generated codelets.
+set(SPECTRO_FFTW_URL "https://www.fftw.org/fftw-3.3.11.tar.gz")
+set(SPECTRO_FFTW_SHA256 5630c24cdeb33b131612f7eb4b1a9934234754f9f388ff8617458d0be6f239a1)
+
+set(SPECTRO_ZLIB_URL "https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz")
+set(SPECTRO_ZLIB_SHA256 02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584)
+
+# A short platform name for install hints in messages: "apt", "brew" or "windows".
+if(WIN32)
+    set(SPECTRO_HINT_PLATFORM windows)
+elseif(APPLE)
+    set(SPECTRO_HINT_PLATFORM brew)
+else()
+    set(SPECTRO_HINT_PLATFORM apt)
+endif()
+
+# The target's processor family, for choosing SIMD flags.  MSVC reports the
+# architecture it compiles for; CMAKE_SYSTEM_PROCESSOR is the host's there.
+if(MSVC)
+    set(_spectro_arch "${CMAKE_C_COMPILER_ARCHITECTURE_ID}")
+else()
+    set(_spectro_arch "${CMAKE_SYSTEM_PROCESSOR}")
+endif()
+if(_spectro_arch MATCHES "^(x64|X86|x86|x86_64|AMD64|amd64|i[3-6]86)$")
+    set(SPECTRO_TARGET_X86 TRUE)
+else()
+    set(SPECTRO_TARGET_X86 FALSE)
+endif()
+
 # Downloads and unpacks <name> without running its own CMakeLists.txt.
 # Sets <name>_SOURCE_DIR in the caller's scope.
 macro(spectro_fetch_sources name url sha256)
@@ -64,15 +97,102 @@ macro(spectro_fetch_sources name url sha256)
 endmacro()
 
 find_package(Threads REQUIRED)
-find_package(PkgConfig REQUIRED)
+# pkg-config is how Linux and Homebrew describe their libraries.  It is not
+# used with MSVC: a pkg-config found on such a system (Strawberry Perl, MSYS2)
+# describes libraries built for another compiler.
+if(NOT MSVC)
+    find_package(PkgConfig QUIET)
+endif()
 
 # --- FFTW ----------------------------------------------------------------------
-pkg_check_modules(FFTW3F REQUIRED IMPORTED_TARGET fftw3f)
+# Builds single-precision FFTW from its release with its own CMake project, as
+# a static library.  A function, so that the settings below stay local to it.
+function(spectro_build_fftw)
+    set(BUILD_SHARED_LIBS OFF)
+    set(BUILD_TESTS       OFF)
+    set(ENABLE_FLOAT      ON)
+    set(ENABLE_THREADS    OFF)
+    set(ENABLE_OPENMP     OFF)
+    set(DISABLE_FORTRAN   ON)
+    if(SPECTRO_TARGET_X86)
+        # SIMD codelets, each compiled for its own instruction set and chosen at
+        # run time by what the CPU supports.
+        set(ENABLE_SSE2 ON)
+        set(ENABLE_AVX  ON)
+        if(MSVC)
+            # FFTW's CMake project replaces the AVX2 flags with -mfma for GCC and
+            # Clang, which then cannot compile them; MSVC has no such flag.
+            set(ENABLE_AVX2 ON)
+        endif()
+    endif()
+    set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)  # let the settings above override its option()s
+    # It asks for CMake 3.0, which CMake 4 no longer emulates.
+    set(CMAKE_POLICY_VERSION_MINIMUM 3.10)
+    set(CMAKE_WARN_DEPRECATED OFF)
+    FetchContent_Declare(fftw
+        URL "${SPECTRO_FFTW_URL}"
+        URL_HASH SHA256=${SPECTRO_FFTW_SHA256}
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        EXCLUDE_FROM_ALL SYSTEM)
+    FetchContent_MakeAvailable(fftw)
+    # Its target only names its include directory for an installed copy.
+    target_include_directories(spectro_fftw SYSTEM INTERFACE "${fftw_SOURCE_DIR}/api")
+    target_link_libraries(spectro_fftw INTERFACE fftw3f)
+endfunction()
+
+add_library(spectro_fftw INTERFACE)
+set(SPECTRO_HAVE_FFTW OFF)
+if(PKG_CONFIG_FOUND)
+    pkg_check_modules(FFTW3F QUIET IMPORTED_TARGET fftw3f)
+    if(FFTW3F_FOUND)
+        target_link_libraries(spectro_fftw INTERFACE PkgConfig::FFTW3F)
+        set(SPECTRO_HAVE_FFTW ON)
+        message(STATUS "FFTW: system package (${FFTW3F_VERSION})")
+    endif()
+endif()
+if(NOT SPECTRO_HAVE_FFTW)
+    # A CMake package, such as vcpkg's or one installed by FFTW's own CMake build.
+    find_package(FFTW3f CONFIG QUIET)
+    if(TARGET FFTW3::fftw3f)
+        target_link_libraries(spectro_fftw INTERFACE FFTW3::fftw3f)
+        set(SPECTRO_HAVE_FFTW ON)
+        message(STATUS "FFTW: CMake package (${FFTW3f_DIR})")
+    endif()
+endif()
+if(NOT SPECTRO_HAVE_FFTW)
+    find_path(FFTW3F_INCLUDE_DIR fftw3.h)
+    find_library(FFTW3F_LIBRARY NAMES fftw3f libfftw3f-3 fftw3f-3)
+    if(FFTW3F_INCLUDE_DIR AND FFTW3F_LIBRARY)
+        target_include_directories(spectro_fftw INTERFACE "${FFTW3F_INCLUDE_DIR}")
+        target_link_libraries(spectro_fftw INTERFACE "${FFTW3F_LIBRARY}")
+        set(SPECTRO_HAVE_FFTW ON)
+        message(STATUS "FFTW: ${FFTW3F_LIBRARY}")
+    endif()
+endif()
+if(NOT SPECTRO_HAVE_FFTW)
+    if(NOT SPECTRO_FETCH_MISSING)
+        if(SPECTRO_HINT_PLATFORM STREQUAL "brew")
+            set(_fftw_how "brew install fftw")
+        elseif(SPECTRO_HINT_PLATFORM STREQUAL "windows")
+            set(_fftw_how "vcpkg install fftw3 (and use the vcpkg toolchain file)")
+        else()
+            set(_fftw_how "sudo apt install libfftw3-dev")
+        endif()
+        message(FATAL_ERROR
+            "FFTW (single precision) is not installed and SPECTRO_FETCH_MISSING is OFF.\n"
+            "Install it, e.g. with: ${_fftw_how}\n"
+            "or configure with -DSPECTRO_FETCH_MISSING=ON.")
+    endif()
+    spectro_build_fftw()
+    message(STATUS "FFTW: building from source")
+endif()
 
 # --- libbladeRF (optional) -------------------------------------------------------
 set(SPECTRO_HAVE_BLADERF OFF)
 if(SPECTRO_WITH_BLADERF)
-    pkg_check_modules(BLADERF IMPORTED_TARGET libbladeRF)
+    if(PKG_CONFIG_FOUND)
+        pkg_check_modules(BLADERF IMPORTED_TARGET libbladeRF)
+    endif()
     if(BLADERF_FOUND)
         add_library(spectro_bladerf INTERFACE)
         target_link_libraries(spectro_bladerf INTERFACE PkgConfig::BLADERF)
@@ -82,7 +202,7 @@ if(SPECTRO_WITH_BLADERF)
         find_library(BLADERF_LIBRARY NAMES bladeRF)
         if(BLADERF_INCLUDE_DIR AND BLADERF_LIBRARY)
             add_library(spectro_bladerf INTERFACE)
-            target_include_directories(spectro_bladerf INTERFACE "${BLADERF_INCLUDE_DIR}")
+            target_include_directories(spectro_bladerf SYSTEM INTERFACE "${BLADERF_INCLUDE_DIR}")
             target_link_libraries(spectro_bladerf INTERFACE "${BLADERF_LIBRARY}")
             set(SPECTRO_HAVE_BLADERF ON)
         endif()
@@ -90,15 +210,18 @@ if(SPECTRO_WITH_BLADERF)
     if(SPECTRO_HAVE_BLADERF)
         message(STATUS "libbladeRF: found")
     else()
-        if(APPLE)
-            set(_bladerf_hint "brew install libbladerf")
+        if(SPECTRO_HINT_PLATFORM STREQUAL "brew")
+            set(_bladerf_how "Install it with e.g. 'brew install libbladerf'.")
+        elseif(SPECTRO_HINT_PLATFORM STREQUAL "windows")
+            set(_bladerf_how "To add it, point CMAKE_PREFIX_PATH at a libbladeRF with its header "
+                             "and import library (see the README).")
         else()
-            set(_bladerf_hint "sudo apt install libbladerf-dev")
+            set(_bladerf_how "Install it with e.g. 'sudo apt install libbladerf-dev'.")
         endif()
+        string(CONCAT _bladerf_how ${_bladerf_how})
         message(WARNING
             "libbladeRF was not found: building WITHOUT radio support "
-            "(only the simulator and file playback will work). "
-            "Install it with e.g. '${_bladerf_hint}'.")
+            "(only the simulator and file playback will work). ${_bladerf_how}")
     endif()
 else()
     message(STATUS "libbladeRF: disabled (SPECTRO_WITH_BLADERF=OFF)")
@@ -107,7 +230,9 @@ endif()
 # --- librtlsdr (optional) --------------------------------------------------------
 set(SPECTRO_HAVE_RTLSDR OFF)
 if(SPECTRO_WITH_RTLSDR)
-    pkg_check_modules(RTLSDR IMPORTED_TARGET librtlsdr)
+    if(PKG_CONFIG_FOUND)
+        pkg_check_modules(RTLSDR IMPORTED_TARGET librtlsdr)
+    endif()
     if(RTLSDR_FOUND)
         add_library(spectro_rtlsdr INTERFACE)
         target_link_libraries(spectro_rtlsdr INTERFACE PkgConfig::RTLSDR)
@@ -117,7 +242,7 @@ if(SPECTRO_WITH_RTLSDR)
         find_library(RTLSDR_LIBRARY NAMES rtlsdr)
         if(RTLSDR_INCLUDE_DIR AND RTLSDR_LIBRARY)
             add_library(spectro_rtlsdr INTERFACE)
-            target_include_directories(spectro_rtlsdr INTERFACE "${RTLSDR_INCLUDE_DIR}")
+            target_include_directories(spectro_rtlsdr SYSTEM INTERFACE "${RTLSDR_INCLUDE_DIR}")
             target_link_libraries(spectro_rtlsdr INTERFACE "${RTLSDR_LIBRARY}")
             set(SPECTRO_HAVE_RTLSDR ON)
         endif()
@@ -125,14 +250,15 @@ if(SPECTRO_WITH_RTLSDR)
     if(SPECTRO_HAVE_RTLSDR)
         message(STATUS "librtlsdr: found")
     else()
-        if(APPLE)
-            set(_rtlsdr_hint "brew install librtlsdr")
+        if(SPECTRO_HINT_PLATFORM STREQUAL "brew")
+            set(_rtlsdr_how "install it with e.g. 'brew install librtlsdr'")
+        elseif(SPECTRO_HINT_PLATFORM STREQUAL "windows")
+            set(_rtlsdr_how "install it with e.g. 'vcpkg install rtlsdr' and the vcpkg toolchain file")
         else()
-            set(_rtlsdr_hint "sudo apt install librtlsdr-dev")
+            set(_rtlsdr_how "install it with e.g. 'sudo apt install librtlsdr-dev'")
         endif()
         message(STATUS
-            "librtlsdr: not found, building without RTL-SDR support "
-            "(install it with e.g. '${_rtlsdr_hint}')")
+            "librtlsdr: not found, building without RTL-SDR support (${_rtlsdr_how})")
     endif()
 else()
     message(STATUS "librtlsdr: disabled (SPECTRO_WITH_RTLSDR=OFF)")
@@ -217,9 +343,76 @@ if(NOT SPECTRO_BUILD_GUI)
     return()
 endif()
 
-find_package(ZLIB REQUIRED)
+# --- zlib ----------------------------------------------------------------------
+add_library(spectro_zlib INTERFACE)
+find_package(ZLIB QUIET)
+if(ZLIB_FOUND)
+    target_link_libraries(spectro_zlib INTERFACE ZLIB::ZLIB)
+    message(STATUS "zlib: system (${ZLIB_VERSION_STRING})")
+else()
+    if(NOT SPECTRO_FETCH_MISSING)
+        message(FATAL_ERROR "zlib is not installed and SPECTRO_FETCH_MISSING is OFF.")
+    endif()
+    # Like ImGui, compiled in from its sources (without the gz* file functions,
+    # which are not needed for writing PNG files).
+    spectro_fetch_sources(zlib_sources "${SPECTRO_ZLIB_URL}" ${SPECTRO_ZLIB_SHA256})
+    set(_zlib_files adler32 compress crc32 deflate infback inffast inflate inftrees trees uncompr zutil)
+    list(TRANSFORM _zlib_files PREPEND "${zlib_sources_SOURCE_DIR}/")
+    list(TRANSFORM _zlib_files APPEND ".c")
+    add_library(spectro_zlib_static STATIC ${_zlib_files})
+    target_include_directories(spectro_zlib_static SYSTEM PUBLIC "${zlib_sources_SOURCE_DIR}")
+    if(MSVC)
+        target_compile_definitions(spectro_zlib_static PRIVATE _CRT_SECURE_NO_DEPRECATE _CRT_NONSTDC_NO_DEPRECATE)
+    endif()
+    target_link_libraries(spectro_zlib INTERFACE spectro_zlib_static)
+    message(STATUS "zlib: fetched")
+endif()
 
 # --- Vulkan --------------------------------------------------------------------
+# Windows without the Vulkan SDK: the loader, vulkan-1.dll, comes with every GPU
+# driver, but its import library only with the SDK.  An import library holds no
+# more than the names the DLL exports, so this makes one from every function
+# the headers in <include_dir> declare (the program only imports those it
+# calls), and returns its path in <out_var>.
+function(spectro_make_vulkan_import_library include_dir out_var)
+    if(CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+        set(machine x64)
+    elseif(CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64")
+        set(machine arm64)
+    else()
+        # (32-bit x86 would need the decorated names of __stdcall functions.)
+        message(FATAL_ERROR
+            "The Vulkan loader's import library (vulkan-1.lib) was not found. "
+            "Install the Vulkan SDK: https://vulkan.lunarg.com/sdk/home#windows")
+    endif()
+    set(names "")
+    foreach(header vulkan_core.h vulkan_win32.h)
+        file(STRINGS "${include_dir}/vulkan/${header}" prototypes
+             REGEX "^VKAPI_ATTR .* VKAPI_CALL vk[A-Za-z0-9_]+\\(")
+        foreach(prototype IN LISTS prototypes)
+            string(REGEX REPLACE "^.* VKAPI_CALL (vk[A-Za-z0-9_]+)\\(.*$" "\\1" name "${prototype}")
+            list(APPEND names "${name}")
+        endforeach()
+    endforeach()
+    list(REMOVE_DUPLICATES names)
+    list(JOIN names "\n    " exports)
+    set(dir "${CMAKE_BINARY_DIR}/vulkan-loader")
+    file(CONFIGURE OUTPUT "${dir}/vulkan-1.def"
+         CONTENT "LIBRARY vulkan-1.dll\nEXPORTS\n    ${exports}\n" @ONLY)  # rewritten only if changed
+    set(lib "${dir}/vulkan-1.lib")
+    if(NOT EXISTS "${lib}" OR "${dir}/vulkan-1.def" IS_NEWER_THAN "${lib}")
+        execute_process(
+            COMMAND "${CMAKE_AR}" /nologo "/def:${dir}/vulkan-1.def" "/machine:${machine}" "/out:${lib}"
+            RESULT_VARIABLE result
+            OUTPUT_VARIABLE output
+            ERROR_VARIABLE  output)
+        if(NOT result EQUAL 0)
+            message(FATAL_ERROR "Could not make an import library for vulkan-1.dll:\n${output}")
+        endif()
+    endif()
+    set(${out_var} "${lib}" PARENT_SCOPE)
+endfunction()
+
 add_library(spectro_vulkan INTERFACE)
 find_package(Vulkan QUIET)
 if(Vulkan_FOUND)
@@ -233,9 +426,11 @@ else()
         NAMES vulkan libvulkan.so.1 vulkan-1
         HINTS ENV VULKAN_SDK
         PATH_SUFFIXES lib)
-    if(NOT SPECTRO_VULKAN_LOADER)
-        if(APPLE)
+    if(NOT SPECTRO_VULKAN_LOADER AND NOT MSVC)
+        if(SPECTRO_HINT_PLATFORM STREQUAL "brew")
             set(_vulkan_hint "brew install vulkan-loader molten-vk")
+        elseif(SPECTRO_HINT_PLATFORM STREQUAL "windows")
+            set(_vulkan_hint "the Vulkan SDK from https://vulkan.lunarg.com")
         else()
             set(_vulkan_hint "sudo apt install libvulkan1 mesa-vulkan-drivers")
         endif()
@@ -251,12 +446,26 @@ else()
         spectro_fetch_sources(vulkan_headers
             "${SPECTRO_VULKAN_HEADERS_URL}" ${SPECTRO_VULKAN_HEADERS_SHA256})
         set(SPECTRO_VULKAN_INCLUDE_DIR "${vulkan_headers_SOURCE_DIR}/include")
-        message(STATUS "Vulkan: fetched headers + system loader ${SPECTRO_VULKAN_LOADER}")
+        set(_vulkan_headers "fetched headers")
     else()
-        message(STATUS "Vulkan: system headers + loader ${SPECTRO_VULKAN_LOADER}")
+        set(_vulkan_headers "system headers")
+    endif()
+    if(SPECTRO_VULKAN_LOADER)
+        set(_vulkan_loader "${SPECTRO_VULKAN_LOADER}")
+        message(STATUS "Vulkan: ${_vulkan_headers} + system loader ${_vulkan_loader}")
+    else()
+        spectro_make_vulkan_import_library("${SPECTRO_VULKAN_INCLUDE_DIR}" _vulkan_loader)
+        message(STATUS "Vulkan: ${_vulkan_headers} + the GPU driver's vulkan-1.dll (import library made from the headers)")
     endif()
     target_include_directories(spectro_vulkan SYSTEM INTERFACE "${SPECTRO_VULKAN_INCLUDE_DIR}")
-    target_link_libraries(spectro_vulkan INTERFACE "${SPECTRO_VULKAN_LOADER}")
+    target_link_libraries(spectro_vulkan INTERFACE "${_vulkan_loader}")
+endif()
+if(MSVC)
+    # Load vulkan-1.dll when Vulkan is first used, not when the program starts:
+    # then it starts (--headless, --help) on a system without a Vulkan driver.
+    # It asks glfwVulkanSupported() before any Vulkan call.
+    target_link_options(spectro_vulkan INTERFACE "/DELAYLOAD:vulkan-1.dll")
+    target_link_libraries(spectro_vulkan INTERFACE delayimp)
 endif()
 
 # --- GLFW ----------------------------------------------------------------------
@@ -289,14 +498,16 @@ else()
         message(STATUS "GLFW: fetched headers + system runtime ${SPECTRO_GLFW_RUNTIME}")
     else()
         if(NOT SPECTRO_FETCH_MISSING)
-            if(APPLE)
+            if(SPECTRO_HINT_PLATFORM STREQUAL "brew")
                 message(FATAL_ERROR "GLFW is not installed (try 'brew install glfw').")
+            elseif(SPECTRO_HINT_PLATFORM STREQUAL "windows")
+                message(FATAL_ERROR "GLFW is not installed (try 'vcpkg install glfw3' with the vcpkg toolchain file).")
             else()
                 message(FATAL_ERROR "GLFW is not installed (try 'sudo apt install libglfw3-dev').")
             endif()
         endif()
-        # Build GLFW from source.  This needs the X11 and/or Wayland development
-        # headers; GLFW's own configure step reports what is missing.
+        # Build GLFW from source.  On Linux this needs the X11 and/or Wayland
+        # development headers; GLFW's own configure step reports what is missing.
         set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
         set(GLFW_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
         set(GLFW_BUILD_DOCS     OFF CACHE BOOL "" FORCE)
@@ -385,28 +596,62 @@ elseif(SPECTRO_GLSLANG)
     message(STATUS "Shader compiler: ${SPECTRO_GLSLANG}")
 else()
     if(NOT SPECTRO_FETCH_MISSING)
-        if(APPLE)
+        if(SPECTRO_HINT_PLATFORM STREQUAL "brew")
             message(FATAL_ERROR "No GLSL compiler found (try 'brew install glslang').")
+        elseif(SPECTRO_HINT_PLATFORM STREQUAL "windows")
+            message(FATAL_ERROR "No GLSL compiler found (install the Vulkan SDK, which has glslc).")
         else()
             message(FATAL_ERROR
                 "No GLSL compiler found (try 'sudo apt install glslc' or 'glslang-tools').")
         endif()
     endif()
-    # Build the reference compiler as a host tool.  Needs Python 3 at build time.
+    # Build the reference compiler as a host tool: glslang's libraries with its
+    # own CMake project, and its command-line program here, because glslang's
+    # target for the program needs Python 3 to write one small header.  That
+    # header is written by a CMake script instead.
     set(ENABLE_OPT             OFF CACHE BOOL "" FORCE)  # would need SPIRV-Tools
     set(ENABLE_HLSL            OFF CACHE BOOL "" FORCE)
     set(BUILD_EXTERNAL         OFF CACHE BOOL "" FORCE)
     set(GLSLANG_TESTS          OFF CACHE BOOL "" FORCE)
     set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
-    set(ENABLE_GLSLANG_BINARIES ON CACHE BOOL "" FORCE)
+    set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(glslang
         URL "${SPECTRO_GLSLANG_URL}"
         URL_HASH SHA256=${SPECTRO_GLSLANG_SHA256}
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE
         EXCLUDE_FROM_ALL SYSTEM)
     FetchContent_MakeAvailable(glslang)
-    set(SPECTRO_SHADER_COMPILER "$<TARGET_FILE:glslang-standalone>")
+
+    set(_glslang_generated "${CMAKE_CURRENT_BINARY_DIR}/generated/glslang-standalone")
+    set(_glslang_intrinsics "${_glslang_generated}/glslang/glsl_intrinsic_header.h")
+    file(GLOB _glslang_extension_headers "${glslang_SOURCE_DIR}/glslang/ExtensionHeaders/*.glsl")
+    add_custom_command(
+        OUTPUT "${_glslang_intrinsics}"
+        COMMAND "${CMAKE_COMMAND}"
+            "-DINPUT_DIR=${glslang_SOURCE_DIR}/glslang/ExtensionHeaders"
+            "-DOUTPUT=${_glslang_intrinsics}"
+            -P "${CMAKE_CURRENT_LIST_DIR}/GlslangIntrinsicHeader.cmake"
+        DEPENDS "${CMAKE_CURRENT_LIST_DIR}/GlslangIntrinsicHeader.cmake" ${_glslang_extension_headers}
+        COMMENT "Generating glsl_intrinsic_header.h"
+        VERBATIM)
+    add_executable(spectro_glslang
+        "${glslang_SOURCE_DIR}/StandAlone/StandAlone.cpp"
+        "${_glslang_intrinsics}")
+    # glslang sets its feature macros, and turns off RTTI and exceptions, for
+    # its whole directory: compile its program with the same.
+    get_directory_property(_glslang_definitions DIRECTORY "${glslang_SOURCE_DIR}" COMPILE_DEFINITIONS)
+    get_directory_property(_glslang_options     DIRECTORY "${glslang_SOURCE_DIR}" COMPILE_OPTIONS)
+    target_compile_definitions(spectro_glslang PRIVATE ${_glslang_definitions})
+    target_compile_options(spectro_glslang PRIVATE ${_glslang_options})
+    target_include_directories(spectro_glslang PRIVATE
+        "${_glslang_generated}" "${glslang_SOURCE_DIR}/External")
+    target_link_libraries(spectro_glslang PRIVATE
+        glslang glslang-default-resource-limits Threads::Threads)
+    if(WIN32)
+        target_link_libraries(spectro_glslang PRIVATE psapi)
+    endif()
+    set(SPECTRO_SHADER_COMPILER "$<TARGET_FILE:spectro_glslang>")
     set(SPECTRO_SHADER_COMPILER_KIND glslang)
-    set(SPECTRO_SHADER_COMPILER_DEPENDS glslang-standalone)
+    set(SPECTRO_SHADER_COMPILER_DEPENDS spectro_glslang)
     message(STATUS "Shader compiler: building glslang from source")
 endif()

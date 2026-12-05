@@ -36,6 +36,9 @@ std::string open_error_message(int status, const std::string& device)
     if (status == BLADERF_ERR_NODEV) {
 #if defined(__APPLE__)
         msg += " Check that it is plugged in and that no other program (bladeRF-cli, GNU Radio, ...) is using it.";
+#elif defined(_WIN32)
+        msg += " Check that it is plugged in, that its driver is installed (Nuand's Windows installer), and "
+               "that no other program (bladeRF-cli, GNU Radio, ...) is using it.";
 #else
         msg += " Check that it is plugged in, that no other program (bladeRF-cli, GNU Radio, ...) "
                "is using it, and that this user may access it (udev rules / 'plugdev' group).";
@@ -253,7 +256,7 @@ void BladeRfSource::start()
             while (remaining > 0) {
                 struct bladerf_metadata meta;
                 std::memset(&meta, 0, sizeof(meta));
-                meta.flags = BLADERF_META_FLAG_RX_NOW;
+                meta.flags = static_cast<uint32_t>(BLADERF_META_FLAG_RX_NOW);  // (1 << 31), an int
                 const unsigned count = static_cast<unsigned>(std::min<long long>(remaining, buffer_size));
                 status = bladerf_sync_rx(dev_, scratch.data(), count, &meta, 1000);
                 if (status != 0)
@@ -303,7 +306,7 @@ int BladeRfSource::read(int16_t* iq, int max_samples, ReadStatus& status)
 
     struct bladerf_metadata meta;
     std::memset(&meta, 0, sizeof(meta));
-    meta.flags = BLADERF_META_FLAG_RX_NOW;
+    meta.flags = static_cast<uint32_t>(BLADERF_META_FLAG_RX_NOW);
 
     const int result = bladerf_sync_rx(dev_, iq, static_cast<unsigned>(max_samples), &meta, 500);
     if (result == BLADERF_ERR_TIMEOUT) {

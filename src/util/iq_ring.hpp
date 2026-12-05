@@ -25,13 +25,11 @@ public:
           mask_(capacity_ - 1)
     {
         const size_t bytes = capacity_ * 2 * sizeof(int16_t);
-        data_ = static_cast<int16_t*>(std::aligned_alloc(64, bytes));
-        if (!data_)
-            throw std::bad_alloc();
+        data_ = static_cast<int16_t*>(::operator new(bytes, kAlignment));  // throws std::bad_alloc
         std::memset(data_, 0, bytes);  // also pre-faults the pages
     }
 
-    ~IqRing() { std::free(data_); }
+    ~IqRing() { ::operator delete(data_, kAlignment); }
 
     IqRing(const IqRing&)            = delete;
     IqRing& operator=(const IqRing&) = delete;
@@ -130,6 +128,8 @@ private:
         event_.fetch_add(1, std::memory_order_release);
         event_.notify_all();
     }
+
+    static constexpr std::align_val_t kAlignment{64};
 
     int16_t*     data_ = nullptr;
     const size_t capacity_;

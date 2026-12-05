@@ -124,3 +124,51 @@ jobs:
             -DSPECTRO_NATIVE_ARCH=OFF
           cmake --build build-headless
           ./build-headless/spectrogram --source sim --headless --duration 2
+
+  windows:
+    name: Windows (${{ matrix.config }})
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - config: default
+            extra_flags: ""
+            check_headless_build: true
+          - config: full-optional
+            extra_flags: "-DSPECTRO_WITH_MBELIB=ON -DSPECTRO_WITH_WHISPER=ON"
+            check_headless_build: false
+
+    # Nothing to install: the build fetches FFTW, zlib, GLFW, glslang and the
+    # Vulkan headers, and Visual Studio's generator needs no developer prompt.
+    # vulkan-1.dll is delay-loaded, so the headless runs need no GPU driver.
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure and build
+        run: |
+          cmake -S . -B build \
+            -DSPECTRO_WARNINGS_AS_ERRORS=ON \
+            -DSPECTRO_NATIVE_ARCH=OFF \
+            ${{ matrix.extra_flags }}
+          cmake --build build --config Release --parallel
+
+      - name: Run unit tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Smoke test headless simulator
+        run: ./build/Release/spectrogram.exe --source sim --headless --duration 2
+
+      - name: Build and smoke test headless-only configuration
+        if: matrix.check_headless_build
+        run: |
+          cmake -S . -B build-headless \
+            -DSPECTRO_BUILD_GUI=OFF \
+            -DSPECTRO_BUILD_TESTS=OFF \
+            -DSPECTRO_WARNINGS_AS_ERRORS=ON \
+            -DSPECTRO_NATIVE_ARCH=OFF
+          cmake --build build-headless --config Release --parallel
+          ./build-headless/Release/spectrogram.exe --source sim --headless --duration 2

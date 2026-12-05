@@ -1,5 +1,6 @@
-// Ctrl-C / SIGTERM handling: request an orderly shutdown so the radio is always
-// stopped and closed properly.  A second signal exits immediately.
+// Ctrl-C / SIGTERM (and Ctrl-Break on Windows) handling: request an orderly
+// shutdown so the radio is always stopped and closed properly.  A second signal
+// exits immediately.
 #pragma once
 
 namespace spectro {

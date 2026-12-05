@@ -1,6 +1,11 @@
 # Build directories
 /build/
 /build-*/
+/out/
+
+# Visual Studio state and personal CMake presets
+/.vs/
+/CMakeUserPresets.json
 
 # Screenshots saved by the application
 /spectrogram-*.png
