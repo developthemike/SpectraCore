@@ -383,7 +383,7 @@ App::App(const Options& options)
 #ifdef GLFW_WAYLAND_APP_ID
     glfwWindowHintString(GLFW_WAYLAND_APP_ID, "spectrogram");
 #endif
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(_WIN32)
     glfwWindowHintString(GLFW_X11_CLASS_NAME, "spectrogram");
     glfwWindowHintString(GLFW_X11_INSTANCE_NAME, "spectrogram");
 #endif
@@ -893,14 +893,8 @@ void App::take_screenshot(const std::string& path)
     }
     std::string file = path;
     if (file.empty()) {
-        char        name[64];
-        std::time_t now = std::time(nullptr);
-        std::tm     local{};
-#if defined(_WIN32)
-        localtime_s(&local, &now);
-#else
-        localtime_r(&now, &local);
-#endif
+        char          name[64];
+        const std::tm local = local_time(std::time(nullptr));
         std::strftime(name, sizeof(name), "spectrogram-%Y%m%d-%H%M%S.png", &local);
         file = name;
     }
@@ -2887,10 +2881,8 @@ void App::draw_transcript_window()
                 const Transcript& t = transcripts_[i];
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
-                const auto when = static_cast<std::time_t>(std::floor(t.start));
-                std::tm    local{};
-                localtime_r(&when, &local);
-                char clock[16];
+                const std::tm local = local_time(static_cast<std::time_t>(std::floor(t.start)));
+                char          clock[16];
                 std::strftime(clock, sizeof(clock), "%H:%M:%S", &local);
                 ImGui::TextUnformatted(clock);
                 if (ImGui::IsItemHovered())

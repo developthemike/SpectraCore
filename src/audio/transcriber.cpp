@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "util/log.hpp"
+#include "util/platform.hpp"
 #include "util/thread_util.hpp"
 
 #if SPECTRO_HAVE_WHISPER
@@ -80,10 +81,8 @@ std::string transcript_channel(const Transcript& t)
 
 std::string format_transcript(const Transcript& t)
 {
-    const auto  seconds = static_cast<std::time_t>(std::floor(t.start));
-    std::tm     local{};
-    localtime_r(&seconds, &local);
-    char when[32];
+    const std::tm local = local_time(static_cast<std::time_t>(std::floor(t.start)));
+    char          when[32];
     std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", &local);
     const std::string who = transcript_speaker(t);
     char              head[192];

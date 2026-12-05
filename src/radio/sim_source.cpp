@@ -601,7 +601,7 @@ p25::Tsbk SimSource::next_p25_block()
     case 3: return tsbk::channel_plan_tdma(2, 3, base_hz, 12.5e3, -45e6);
     default:
         if (p25_->on_air())
-            return tsbk::group_grant(voice_channel, kP25Call.talkgroup, kP25Call.source);
+            return tsbk::group_grant(voice_channel, static_cast<uint16_t>(kP25Call.talkgroup), kP25Call.source);
         if (p25p2_->on_air())
             return tsbk::group_grant(phase2_channel, static_cast<uint16_t>(kP25Phase2Call.talkgroup), kP25Phase2Call.source);
         return block == 4 ? tsbk::channel_plan(1, base_hz, 12.5e3, -45e6)

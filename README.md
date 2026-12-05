@@ -60,11 +60,12 @@ in the 3D view with the control panel, as a 2D waterfall, and as a spectrum.
 
 ## Building
 
-Requirements: Linux or macOS, a C++20 compiler (GCC, Clang or Apple Clang),
-CMake 3.28 or newer, and the development packages of **FFTW 3** (single
-precision) and **zlib**. **libbladeRF** and **librtlsdr** are optional and add
-hardware radio support (without them, the simulator and file playback still
-work).
+Requirements: Linux, macOS or Windows 10 or newer, a C++20 compiler (GCC,
+Clang, Apple Clang, or MSVC from Visual Studio 2022 or newer), CMake 3.28 or
+newer, and preferably the development packages of **FFTW 3** (single
+precision) and **zlib** (without them, both are built from source).
+**libbladeRF** and **librtlsdr** are optional and add hardware radio support
+(without them, the simulator and file playback still work).
 
 ### Linux (Debian/Ubuntu)
 
@@ -101,6 +102,41 @@ file playback. For `--validate`, also install `vulkan-validationlayers` (and set
 `VK_LAYER_PATH=$(brew --prefix vulkan-validationlayers)/share/vulkan/explicit_layer.d`).
 The LunarG Vulkan SDK for macOS works as well.
 
+### Windows (Visual Studio)
+
+Install [Visual Studio](https://visualstudio.microsoft.com/) 2022 or newer
+(the free Community edition is enough) with the **Desktop development with
+C++** workload, which includes CMake and Ninja. Nothing else is needed: FFTW,
+zlib, GLFW, glslang and the Vulkan headers are downloaded and built with the
+program, and at run time it uses the `vulkan-1.dll` that comes with the
+graphics driver of any recent NVIDIA, AMD or Intel GPU.
+
+Run the commands below in an **x64 Native Tools Command Prompt for VS** (in
+the Start menu), which puts the compiler, CMake and Ninja on the `PATH`, and
+start the program as `build\spectrogram.exe`. Or open the folder in Visual
+Studio and build the **x64 Release** configuration (from `CMakePresets.json`,
+into `out\build\x64-release`); a Debug build is several times slower and can
+lose samples.
+
+- The [Vulkan SDK](https://vulkan.lunarg.com/) is optional. With it, its
+  `glslc` compiles the shaders (a quicker first build), `--validate` finds the
+  validation layers, and `vulkaninfo` and `vkcube` are at hand.
+- **RTL-SDR**: librtlsdr can come from [vcpkg](https://vcpkg.io/)
+  (`vcpkg install rtlsdr`, then configure with
+  `-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`). The
+  dongle needs the WinUSB driver, which [Zadig](https://zadig.akeo.ie/)
+  installs: *Options → List All Devices*, select *Bulk-In, Interface
+  (Interface 0)*, choose *WinUSB* and *Replace Driver*.
+- **bladeRF**: Nuand's Windows installer (see their
+  [Getting Started: Windows](https://github.com/Nuand/bladeRF/wiki/Getting-Started%3A-Windows))
+  installs the driver and libbladeRF. Building with it needs libbladeRF's
+  header and import library (from the installer, or
+  [built from source](https://github.com/Nuand/bladeRF/wiki/Building-libbladeRF-for-Windows)):
+  configure with `-DBLADERF_INCLUDE_DIR=<folder with libbladeRF.h>` and
+  `-DBLADERF_LIBRARY=<path to bladeRF.lib>`, or a `CMAKE_PREFIX_PATH` with
+  `include` and `lib` folders. `bladeRF.dll` must then be on the `PATH` or next
+  to `spectrogram.exe`.
+
 ### Build and run
 
 ```sh
@@ -115,19 +151,23 @@ SHA-256 hashes; nothing is installed system-wide):
 
 | Dependency | System package used if present | Otherwise |
 | --- | --- | --- |
-| Vulkan headers | `libvulkan-dev` / `vulkan-headers` | headers fetched; links the system Vulkan loader |
+| FFTW 3 (single precision) | `libfftw3-dev` / `fftw` | built from source (FFTW 3.3.11) |
+| zlib | `zlib1g-dev` / part of macOS | fetched and compiled in |
+| Vulkan headers | `libvulkan-dev` / `vulkan-headers` / the Vulkan SDK | headers fetched; links the system Vulkan loader (on Windows the graphics driver's `vulkan-1.dll`, through an import library made from the headers) |
 | GLFW | `libglfw3-dev` / `glfw` | headers fetched if the GLFW 3.4+ runtime library is installed, else built from source |
-| GLSL compiler | `glslc`, `glslang-tools` / `glslang` | glslang built from source (needs Python 3; adds about half a minute to the first build) |
+| GLSL compiler | `glslc`, `glslang-tools` / `glslang` / the Vulkan SDK | glslang built from source (adds about half a minute to the first build) |
 | Dear ImGui | — | always fetched and compiled in |
 | miniaudio (sound output) | — | always fetched and compiled in |
 | mbelib-neo (DMR and P25 voice) | — | fetched and compiled in only with `SPECTRO_WITH_MBELIB=ON` |
 | whisper.cpp (speech to text) | — | fetched and compiled in only with `SPECTRO_WITH_WHISPER=ON` |
 
-Sound goes out through CoreAudio on macOS, or PulseAudio / PipeWire, ALSA or
-JACK on Linux, whichever is running; building needs no extra audio packages.
+Sound goes out through CoreAudio on macOS, WASAPI on Windows, or PulseAudio /
+PipeWire, ALSA or JACK on Linux, whichever is running; building needs no extra
+audio packages.
 
 At run time you need a Vulkan-capable GPU driver (`mesa-vulkan-drivers` on
-Linux, or `molten-vk` / the Vulkan SDK on macOS).
+Linux, `molten-vk` / the Vulkan SDK on macOS, or the GPU maker's graphics
+driver on Windows).
 
 CMake options:
 
@@ -140,7 +180,7 @@ CMake options:
 | `SPECTRO_WITH_MBELIB` | `OFF` | `ON` decodes DMR and P25 voice with mbelib-neo; read [Digital voice](#digital-voice) first |
 | `SPECTRO_WITH_WHISPER` | `OFF` | `ON` can write out the DMR and P25 voice as text with whisper.cpp; see [Speech to text](#speech-to-text) |
 | `SPECTRO_BUILD_TESTS` | `ON` | Build the unit tests (`ctest --test-dir build`) |
-| `SPECTRO_NATIVE_ARCH` | `ON` | Compile for this machine's CPU (`-march=native`) |
+| `SPECTRO_NATIVE_ARCH` | `ON` | Compile for this machine's CPU (`-march=native`; with MSVC, `/arch:AVX2` if the CPU has AVX2) |
 | `SPECTRO_FETCH_MISSING` | `ON` | Allow downloading the dependencies listed above |
 
 If libbladeRF is not found, CMake warns and builds the program without bladeRF
@@ -190,8 +230,8 @@ cmake -S . -B build -G Ninja -DSPECTRO_WITH_MBELIB=ON -DSPECTRO_WITH_WHISPER=ON
 ```
 
 which downloads whisper.cpp 1.9.5 (pinned and checked against its SHA-256
-hash, like the other downloads) and compiles it in (CPU on Linux; Accelerate
-and Metal on macOS, with the Metal shader library embedded). It is
+hash, like the other downloads) and compiles it in (CPU on Linux and Windows;
+Accelerate and Metal on macOS, with the Metal shader library embedded). It is
 MIT licensed. Speech to text needs the vocoders too (above): without them
 there is no voice to write out.
 
@@ -203,6 +243,14 @@ models](https://huggingface.co/ggerganov/whisper.cpp/tree/main), for example
 mkdir -p ~/whisper
 curl -L -o ~/whisper/ggml-small.en.bin \
     https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin
+```
+
+or, in PowerShell on Windows (where plain `curl` is another command, and
+`$HOME` takes the place of `~`):
+
+```powershell
+mkdir $HOME/whisper
+curl.exe -L -o $HOME/whisper/ggml-small.en.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin
 ```
 
 and start the program with `--transcribe ~/whisper/ggml-small.en.bin` (see
@@ -785,11 +833,28 @@ Ubuntu 26.04, Mesa 26:
 - **"Could not open the bladeRF: No devices available"** — check the cable, that
   no other program (bladeRF-cli, GNU Radio, …) has the device open, and that
   your user may access it (the udev rules shipped with libbladeRF; membership of
-  the `plugdev` group).
+  the `plugdev` group). On Windows, the driver comes with Nuand's installer.
 - **"Could not open the RTL-SDR"** — error −3 means your user may not access
   the dongle (install the udev rules from the `rtl-sdr` package and replug it);
   error −6 means another program has it open, or the kernel's DVB-T driver
-  does and could not be detached (`sudo rmmod dvb_usb_rtl28xxu`).
+  does and could not be detached (`sudo rmmod dvb_usb_rtl28xxu`). On Windows,
+  the dongle needs the WinUSB driver (see [Windows](#windows-visual-studio)),
+  and −6 means another program, such as SDR# or SDR++, has it open.
+- **`rtlsdr_demod_write_reg failed with -9`, `r82xx_write: i2c wr failed=-9`**
+  (RTL-SDR) — the dongle refused a request while streaming, typically the
+  first one after a quiet spell; the program repeats tuning and gain requests,
+  so the next attempt goes through. It was seen on an AMD chipset's USB
+  controller. If tuning still fails ("could not tune"), try a USB port on
+  another controller, such as one wired to the CPU, or a USB 2.0 port. The
+  same messages when the program exits are harmless.
+- **"… was blocked by your organization's Device Guard policy"** while
+  building or running the tests (Windows 11), or ctest reports `Not Run` —
+  Smart App Control blocks unsigned programs that it cannot vouch for, and
+  everything the build makes is unsigned: the shader compiler, the tests and
+  the program itself. There are no per-program exceptions. Either turn it off
+  (Windows Security → App & browser control → Smart App Control) or, for the
+  shader compiler alone, install the Vulkan SDK, whose signed `glslc` is used
+  instead.
 - **Samples are being lost** — use a USB 3 port directly on the computer, not a
   hub, and a USB 3 cable. A USB 2 link cannot carry 20 MS/s; the program warns
   at start-up when the radio is on one.
@@ -821,7 +886,12 @@ Ubuntu 26.04, Mesa 26:
 
 - Developed and tested on Linux with a bladeRF x115, at 5 to 40 MS/s. The
   bladeRF 2.0 micro uses the same libbladeRF calls and should work, but has not
-  been tried; neither have other operating systems.
+  been tried; neither have other operating systems. On Windows (Windows 11,
+  Visual Studio 2026, an NVIDIA GPU), the simulator, the display, the sound
+  output and an RTL-SDR dongle (librtlsdr from vcpkg) were tried: it received
+  at 2.4 MS/s without losses and a P25 control channel was decoded, but
+  following a call onto a voice channel has not been tried there. The bladeRF
+  code was only compiled against libbladeRF's headers on Windows.
 - RTL-SDR support was tested with an R820T dongle only.
 - Receive only, one channel.
 - Audio: FM only, narrowband or wideband in mono (no AM or SSB, no stereo or

@@ -1,5 +1,7 @@
 #include <algorithm>
+#include <chrono>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "app/options.hpp"
@@ -118,6 +120,10 @@ TEST(platform_modifier_conventions)
     CHECK(primary_modifier_held(true, false, HostPlatform::MacOS));
     CHECK(!primary_modifier_held(false, false, HostPlatform::MacOS));
     CHECK(std::string(primary_modifier_name(HostPlatform::MacOS)) == "Cmd");
+
+    CHECK(primary_modifier_held(true, false, HostPlatform::Windows));
+    CHECK(!primary_modifier_held(false, true, HostPlatform::Windows));  // the Windows key
+    CHECK(std::string(primary_modifier_name(HostPlatform::Windows)) == "Ctrl");
 }
 
 TEST(platform_window_backend_validation)
@@ -130,6 +136,10 @@ TEST(platform_window_backend_validation)
     CHECK(validate_window_platform("x11", HostPlatform::Linux).empty());
     CHECK(validate_window_platform("wayland", HostPlatform::Linux).empty());
 
+    CHECK(validate_window_platform("", HostPlatform::Windows).empty());
+    CHECK(!validate_window_platform("x11", HostPlatform::Windows).empty());
+    CHECK(!validate_window_platform("wayland", HostPlatform::Windows).empty());
+
     // End-to-end check through parse_options() for the host platform.
     Options     options;
     std::string error;
@@ -137,13 +147,21 @@ TEST(platform_window_backend_validation)
     char        flag[] = "--x11";
     char*       argv[] = {prog, flag};
     const bool  ok     = parse_options(2, argv, options, error);
-    if (current_platform() == HostPlatform::MacOS) {
+    if (current_platform() == HostPlatform::MacOS || current_platform() == HostPlatform::Windows) {
         CHECK(!ok);
         CHECK(!error.empty());
     } else {
         CHECK(ok);
         CHECK(options.platform == "x11");
     }
+}
+
+TEST(local_time_converts_to_the_calendar)
+{
+    // 1 July 1971, 00:00 UTC: 30 June or 1 July 1971 in every time zone.
+    const std::tm t = local_time(std::time_t{47174400});
+    CHECK_EQ(t.tm_year, 71);
+    CHECK(t.tm_mon == 5 || t.tm_mon == 6);
 }
 
 TEST(thread_utilities_work_on_this_platform)
@@ -159,4 +177,22 @@ TEST(thread_utilities_work_on_this_platform)
 
     const double t1 = current_thread_cpu_seconds();
     CHECK(t1 >= t0);
+}
+
+TEST(thread_cpu_time_counts_short_bursts_of_work)
+{
+    // Short bursts of work between sleeps, the way the DSP threads run: a clock that
+    // only counts at scheduler ticks (as Windows' GetThreadTimes does) misses most of it.
+    using steady = std::chrono::steady_clock;
+    double       busy = 0.0;
+    const double t0   = current_thread_cpu_seconds();
+    for (int i = 0; i < 40; ++i) {
+        const auto start = steady::now();
+        while (steady::now() - start < std::chrono::microseconds(500)) {
+        }
+        busy += std::chrono::duration<double>(steady::now() - start).count();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const double cpu = current_thread_cpu_seconds() - t0;
+    CHECK(cpu > 0.5 * busy);
 }

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
+#include <thread>
 
 #include <rtl-sdr.h>
 
@@ -40,6 +41,28 @@ TunerInfo tuner_info(enum rtlsdr_tuner tuner)
     return {nullptr, 0.0, 0.0};
 }
 
+// Runs a librtlsdr control request (tuning, gain), and repeats it a few times if
+// it fails.  While samples stream, some USB controllers have the dongle refuse a
+// request now and then (libusb error -9, "pipe"); a moment later it goes through.
+std::atomic<bool> g_retry_explained{false};
+
+template <typename Request>
+int with_retries(const char* what, Request request)
+{
+    int status = request();
+    int attempt = 1;
+    while (status != 0 && attempt < 5) {
+        ++attempt;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5 * attempt));
+        LOG_DEBUG("RTL-SDR: %s failed (%d), attempt %d", what, status, attempt);
+        status = request();
+    }
+    if (status == 0 && attempt > 1 && !g_retry_explained.exchange(true))
+        LOG_INFO("RTL-SDR: the dongle refused a request (librtlsdr's \"failed with -9\" messages) "
+                 "and accepted it when repeated");
+    return status;
+}
+
 // librtlsdr reports failures as negative libusb error codes.
 std::string open_error_message(int status, const std::string& device)
 {
@@ -50,6 +73,9 @@ std::string open_error_message(int status, const std::string& device)
     if (status == -3) {  // LIBUSB_ERROR_ACCESS
 #if defined(__APPLE__)
         msg += " Check that this user has permission to access the USB device and try reconnecting it.";
+#elif defined(_WIN32)
+        msg += " Another program (SDR#, SDR++, rtl_tcp, ...) may be using it, or it lacks the WinUSB "
+               "driver: install that with Zadig (for 'Bulk-In, Interface (Interface 0)') and plug it in again.";
 #else
         msg += " This user may not access it: install the udev rules that come with librtlsdr "
                "(package 'rtl-sdr') and plug the dongle in again.";
@@ -57,13 +83,25 @@ std::string open_error_message(int status, const std::string& device)
     } else if (status == -6) {  // LIBUSB_ERROR_BUSY
 #if defined(__APPLE__)
         msg += " It is in use by another program (rtl_tcp, GQRX, SDR++, ...).";
+#elif defined(_WIN32)
+        msg += " It is in use by another program (SDR#, SDR++, rtl_tcp, ...).";
 #else
         msg += " It is in use by another program (rtl_tcp, GQRX, ...) or by the kernel's DVB-T driver "
                "(unload it with 'sudo rmmod dvb_usb_rtl28xxu', or blacklist it).";
 #endif
+#if defined(_WIN32)
+    } else if (status == -5 || status == -12) {
+        // LIBUSB_ERROR_NOT_FOUND (a dongle that shows up as a composite device and has no
+        // driver at all) or NOT_SUPPORTED (Windows' own DVB-T driver has it).
+        msg += " It needs the WinUSB driver: install that with Zadig "
+               "(for 'Bulk-In, Interface (Interface 0)') and plug it in again.";
+#endif
     } else {
 #if defined(__APPLE__)
         msg += " Check that it is plugged in and that no other program (rtl_tcp, GQRX, SDR++, ...) is using it.";
+#elif defined(_WIN32)
+        msg += " Check that it is plugged in, that it has the WinUSB driver (installed with Zadig), and "
+               "that no other program (SDR#, SDR++, rtl_tcp, ...) is using it.";
 #else
         msg += " Check that no other program (rtl_tcp, GQRX, ...) or the kernel's DVB-T driver "
                "(dvb_usb_rtl28xxu) is using it, and that this user may access it (udev rules).";
@@ -124,6 +162,8 @@ void RtlSdrSource::start()
         throw std::runtime_error(
 #if defined(__APPLE__)
             "No RTL-SDR was found. Check that it is plugged in and recognised by macOS.");
+#elif defined(_WIN32)
+            "No RTL-SDR was found. Check that it is plugged in and has the WinUSB driver (installed with Zadig).");
 #else
             "No RTL-SDR was found. Check that it is plugged in and that this user may access it "
             "(the udev rules that come with librtlsdr, package 'rtl-sdr').");
@@ -405,7 +445,8 @@ bool RtlSdrSource::set_frequency(double hz)
         return false;
 
     hz = std::clamp(hz, info_.frequency_range.min, info_.frequency_range.max);
-    if (rtlsdr_set_center_freq(dev_, static_cast<uint32_t>(std::llround(hz))) != 0) {
+    const auto freq = static_cast<uint32_t>(std::llround(hz));
+    if (with_retries("tuning", [&] { return rtlsdr_set_center_freq(dev_, freq); }) != 0) {
         LOG_WARN("RTL-SDR: could not tune to %s", format_frequency(hz).c_str());
         return false;
     }
@@ -421,7 +462,8 @@ bool RtlSdrSource::set_gain(double db)
         return false;
 
     const double wanted = gains_db_[rtlsdr_pick_gain(gains_db_, gain_.load(), db)];
-    if (rtlsdr_set_tuner_gain(dev_, static_cast<int>(std::lround(wanted * 10.0))) != 0) {
+    const int    tenths = static_cast<int>(std::lround(wanted * 10.0));
+    if (with_retries("setting the gain", [&] { return rtlsdr_set_tuner_gain(dev_, tenths); }) != 0) {
         LOG_WARN("RTL-SDR: could not set the gain to %.1f dB", wanted);
         return false;
     }
