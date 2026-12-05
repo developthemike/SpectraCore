@@ -253,7 +253,20 @@ if(SPECTRO_WITH_RTLSDR)
         if(SPECTRO_HINT_PLATFORM STREQUAL "brew")
             set(_rtlsdr_how "install it with e.g. 'brew install librtlsdr'")
         elseif(SPECTRO_HINT_PLATFORM STREQUAL "windows")
-            set(_rtlsdr_how "install it with e.g. 'vcpkg install rtlsdr' and the vcpkg toolchain file")
+            # vcpkg's toolchain file is the usual way in, and is easy to get wrong.
+            if(VCPKG_TOOLCHAIN)
+                # Often Visual Studio's own vcpkg: its developer shells set VCPKG_ROOT to it.
+                set(_rtlsdr_how "it is not in ${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}: use the "
+                                "toolchain file of the vcpkg that 'vcpkg install rtlsdr' ran in, not "
+                                "Visual Studio's own vcpkg, which is the VCPKG_ROOT of its developer shells")
+            elseif(CMAKE_TOOLCHAIN_FILE MATCHES "vcpkg\\.cmake$")
+                set(_rtlsdr_how "CMake reads a toolchain file only when a build folder is first "
+                                "configured: use it with a new build folder")
+            else()
+                set(_rtlsdr_how "install it with 'vcpkg install rtlsdr', then configure a new build "
+                                "folder with -DCMAKE_TOOLCHAIN_FILE=<that vcpkg>/scripts/buildsystems/vcpkg.cmake")
+            endif()
+            string(CONCAT _rtlsdr_how ${_rtlsdr_how})
         else()
             set(_rtlsdr_how "install it with e.g. 'sudo apt install librtlsdr-dev'")
         endif()
