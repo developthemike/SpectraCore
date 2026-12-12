@@ -41,6 +41,8 @@ void Pipeline::start()
     acquisition_ = std::make_unique<Acquisition>(*source_, *ring_);
     listener_    = std::make_unique<Listener>(*source_, *acquisition_);
 
+    // From here the engine's planner thread can hold FFTW's planner for
+    // seconds: what needs a plan of its own, as the listener does, comes first.
     engine_->start();
     listener_->start();
     acquisition_->start();
