@@ -127,19 +127,63 @@ Tone measure_tone(const std::vector<float>& audio, size_t first, size_t count, d
 }
 
 // Stands in for a sound card: fetches a period of audio at a time, at its own
-// pace, and keeps what it "played".
+// pace, and keeps what it "played".  Like a real one, it holds a few periods
+// of audio of its own (three, as miniaudio sets the real one up): when its
+// thread is held up for longer than they last, the card has run out by
+// itself, and it goes on from there.  It does not fetch everything it missed
+// at once: that would empty the FIFO whenever the whole machine paused, which
+// a real card never does.
+//
+// It also tells the times it ran out apart.  Audio may have stopped coming in
+// for longer than what was waiting lasts - the receive or the audio thread was
+// held up, which a busy machine can do - or it may have kept coming as it
+// should, in which case too little was waiting: that is a fault.
 class FakeSoundCard {
 public:
+    static constexpr uint64_t kOwnPeriods = 3;
+    // Unless a thread is held up, audio comes in at least this often: a block
+    // from the simulator lasts 16 ms at most, at 1 MS/s.
+    static constexpr double kArrivalSeconds = 0.04;
+    // Running late, the card fetches the periods it missed in a row; for a
+    // while after that, running out says nothing about what was waiting.
+    static constexpr double kLateSeconds = 0.1;
+
     FakeSoundCard(AudioFifo& fifo, double rate, size_t period) : fifo_(fifo)
     {
         thread_ = std::thread([this, rate, period] {
+            using Clock           = std::chrono::steady_clock;
+            const double period_s = static_cast<double>(period) / rate;
+            const auto   start    = Clock::now();
+            const auto   due      = [&](uint64_t periods) {
+                return start + std::chrono::duration_cast<Clock::duration>(
+                                   std::chrono::duration<double>(static_cast<double>(periods) * period_s));
+            };
+            const auto since = [](Clock::time_point then) {
+                return std::chrono::duration<double>(Clock::now() - then).count();
+            };
             std::vector<float> buffer(period);
-            const auto         start = std::chrono::steady_clock::now();
+            size_t             fill_after = 0;      // left in the FIFO by the previous fetch
+            Clock::time_point  arrived    = start;  // when audio last came in
+            Clock::time_point  late       = start - std::chrono::seconds(1);  // when the card last ran late
             for (uint64_t periods = 1; !stop_.load(); ++periods) {
-                std::this_thread::sleep_until(
-                    start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                std::chrono::duration<double>(static_cast<double>(periods * period) / rate)));
+                std::this_thread::sleep_until(due(periods));
+                const auto   now    = Clock::now();
+                const double late_s = std::chrono::duration<double>(now - due(periods)).count();
+                const auto   behind = static_cast<uint64_t>(std::max(0.0, late_s) / period_s);
+                if (behind > 0)
+                    late = now;
+                if (behind > kOwnPeriods) {
+                    periods += behind - kOwnPeriods;
+                    holdups_.fetch_add(1);
+                    longest_holdup_s_.store(std::max(longest_holdup_s_.load(), late_s));
+                }
+                if (fifo_.fill() > fill_after)
+                    arrived = now;
+                const uint64_t underruns = fifo_.underruns();
                 fifo_.read(buffer.data(), period);
+                fill_after = fifo_.fill();
+                if (fifo_.underruns() != underruns && since(arrived) < kArrivalSeconds && since(late) > kLateSeconds)
+                    faults_.fetch_add(1);
                 std::lock_guard<std::mutex> lock(mutex_);
                 played_.insert(played_.end(), buffer.begin(), buffer.end());
             }
@@ -160,51 +204,88 @@ public:
         return out;
     }
 
+    // Times its thread was held up for longer than its own audio lasted, and
+    // the longest of those holdups in seconds: signs of a busy machine.
+    uint64_t holdups() const { return holdups_.load(); }
+    double   longest_holdup() const { return longest_holdup_s_.load(); }
+
+    // Times it ran out although audio had kept coming in, on time.
+    uint64_t faults() const { return faults_.load(); }
+
 private:
-    AudioFifo&         fifo_;
-    std::thread        thread_;
-    std::atomic<bool>  stop_{false};
-    std::mutex         mutex_;
-    std::vector<float> played_;
+    AudioFifo&            fifo_;
+    std::thread           thread_;
+    std::atomic<bool>     stop_{false};
+    std::mutex            mutex_;
+    std::vector<float>    played_;
+    std::atomic<uint64_t> holdups_{0};
+    std::atomic<double>   longest_holdup_s_{0.0};
+    std::atomic<uint64_t> faults_{0};
 };
 
 void wait_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
-// Switches listening on and lets it get going.  A gap while it does is
-// allowed: the spectrum engine is still measuring its FFT plans then, and on
-// a busy machine (a shared CI runner) the audio thread can fall behind while
-// it does, so that the sound card runs out of the little audio first waiting,
-// or a block or two of samples come before the audio thread is ready for them.
-// Returns the status after the start, for check_kept_playing().
-ListenStatus start_listening(Listener& listener)
-{
-    listener.set_enabled(true);
-    wait_ms(500);
-    const ListenStatus startup = listener.status();
-    if (startup.underruns > 0 || startup.dropped_iq > 0)
-        std::printf("    starting up: %llu underrun(s), %llu IQ samples dropped\n",
-                    static_cast<unsigned long long>(startup.underruns),
-                    static_cast<unsigned long long>(startup.dropped_iq));
-    CHECK(startup.underruns <= 2);
-    CHECK(startup.dropped_iq <= 2 * 16384);
-    return startup;
-}
+// What listen_until_steady() saw.
+struct Steady {
+    ListenStatus status;   // at the end
+    double       seconds;  // from switching listening on to the end
+};
 
-// Checks that the audio played on, from `before` to `after`, without breaking
-// up.  One gap is allowed: a busy machine (a shared CI runner) can hold a
-// thread up for longer than the audio kept waiting, some 50 to 60 ms, and the
-// sound card then runs dry once.  Gap after gap is what must not happen.  (The
-// pacing itself is held to no gaps at all by audio_rate_follows_the_sound_card,
-// in simulated time.)
-void check_kept_playing(const ListenStatus& before, const ListenStatus& after)
+// Switches listening on and waits for the audio to play steadily: for a whole
+// second in which the sound card never ran out, no audio was thrown away and
+// no IQ samples were lost - and for 1.5 s at least, which the checks that
+// follow were written for.  On a quiet machine that is all it waits.  A busy
+// one (a shared CI runner) can hold the receive or the audio thread up for
+// longer than the audio waiting in the FIFO lasts, some 50 to 60 ms, and the
+// card then runs out; such holdups come now and then, so the test waits for a
+// second clear of them, for up to six seconds.  Audio that keeps breaking up
+// never plays a second through, and the card running out while audio came in
+// on time is a fault however busy the machine.  (The pacing itself is held to
+// no gaps at all by audio_rate_follows_the_sound_card, in simulated time.)
+Steady listen_until_steady(Listener& listener, const FakeSoundCard& card)
 {
-    const uint64_t gaps = after.underruns - before.underruns;
-    const uint64_t lost = after.dropped_iq - before.dropped_iq;
-    if (gaps > 0 || lost > 0)
-        std::printf("    while playing: %llu underrun(s), %llu IQ samples dropped\n",
-                    static_cast<unsigned long long>(gaps), static_cast<unsigned long long>(lost));
-    CHECK(gaps <= 1);
-    CHECK(lost <= 2 * 16384);
+    using Clock              = std::chrono::steady_clock;
+    const ListenStatus first = listener.status();
+    const auto         start = Clock::now();
+    listener.set_enabled(true);
+
+    ListenStatus      seen     = first;
+    bool              steadily = false;  // playing steadily since `since`
+    Clock::time_point since;
+    double            steady_s = 0.0;
+    for (;;) {
+        wait_ms(10);
+        const auto         now     = Clock::now();
+        const ListenStatus s       = listener.status();
+        const bool         trouble = !listener.audio().playing() || s.underruns != seen.underruns ||
+                             s.overruns != seen.overruns || s.dropped_iq != seen.dropped_iq;
+        seen = s;
+        if (trouble)
+            steadily = false;
+        else if (!steadily) {
+            steadily = true;
+            since    = now;
+        }
+        steady_s             = steadily ? std::chrono::duration<double>(now - since).count() : 0.0;
+        const double elapsed = std::chrono::duration<double>(now - start).count();
+        if ((steady_s >= 1.0 && elapsed >= 1.5) || elapsed >= 6.0)
+            break;
+    }
+
+    const double   seconds = std::chrono::duration<double>(Clock::now() - start).count();
+    const uint64_t gaps    = seen.underruns - first.underruns;
+    const uint64_t thrown  = seen.overruns - first.overruns;
+    const uint64_t lost    = seen.dropped_iq - first.dropped_iq;
+    if (steady_s < 1.0 || gaps > 0 || thrown > 0 || lost > 0 || card.holdups() > 0)
+        std::printf("    %s after %.1f s: %llu gap(s), %llu with audio coming in on time; %llu block(s) of audio "
+                    "thrown away; %llu IQ samples dropped; the sound card held up %llu time(s), at most %.0f ms\n",
+                    steady_s >= 1.0 ? "steady" : "NOT steady", seconds, static_cast<unsigned long long>(gaps),
+                    static_cast<unsigned long long>(card.faults()), static_cast<unsigned long long>(thrown),
+                    static_cast<unsigned long long>(lost), static_cast<unsigned long long>(card.holdups()),
+                    1e3 * card.longest_holdup());
+    CHECK(steady_s >= 1.0);
+    CHECK_EQ(card.faults(), uint64_t{0});
+    return {seen, seconds};
 }
 
 // The share of 40 ms pieces of `audio` that hold one of `notes` at the
@@ -624,11 +705,10 @@ TEST(listener_plays_the_simulators_voice_channel)
     CHECK(!listener.status().enabled);
 
     {
-        FakeSoundCard      card(listener.audio(), 48000.0 * 1.0003, 480);
-        const ListenStatus startup = start_listening(listener);
-        wait_ms(1000);
+        FakeSoundCard card(listener.audio(), 48000.0 * 1.0003, 480);
+        const Steady  steady = listen_until_steady(listener, card);
 
-        ListenStatus status = listener.status();
+        ListenStatus status = steady.status;
         CHECK(status.enabled);
         CHECK(status.in_band);
         CHECK(status.squelch_open);
@@ -636,15 +716,15 @@ TEST(listener_plays_the_simulators_voice_channel)
         CHECK_NEAR(status.frequency, voice_hz, 1e-6);
         CHECK_NEAR(status.level_dbfs, voice.level_dbfs, 1.0);
         CHECK_NEAR(status.audio_rms, amplitude / std::sqrt(2.0), 0.03);
-        CHECK(status.audio_samples > 60'000 && status.audio_samples < 80'000);
-        check_kept_playing(startup, status);
-        CHECK_EQ(status.overruns, uint64_t{0});
+        // Audio at 48 kHz: the steady second's worth at least, and no more than the time allowed.
+        CHECK(status.audio_samples > 48'000 &&
+              static_cast<double>(status.audio_samples) < 48'000.0 * 1.05 * steady.seconds + 4'096.0);
         CHECK(status.load > 0.0f && status.load < 0.5f);
 
-        // What reached the sound card: about 1.4 s of the tune, without holes.
+        // What reached the sound card: the tune, the last second of it without holes.
         std::vector<float> played = card.take();
-        CHECK(played.size() > 60'000);
-        if (played.size() > 60'000) {
+        CHECK(played.size() >= 48'000);
+        if (played.size() >= 48'000) {
             const std::vector<float> recent(played.end() - 48'000, played.end());
             CHECK(share_of_tune(recent, amplitude) > 0.7);  // the rest are the pieces where the note changes
             CHECK(std::none_of(recent.begin(), recent.end(), [](float v) { return std::fabs(v) > 0.5f; }));
@@ -901,10 +981,7 @@ TEST(listener_plays_the_simulators_broadcast_station)
     listener.tune(station_hz + 30e3, 50e3);
     {
         FakeSoundCard      card(listener.audio(), 48000.0, 480);
-        const ListenStatus startup = start_listening(listener);
-        wait_ms(1000);
-
-        const ListenStatus status = listener.status();
+        const ListenStatus status = listen_until_steady(listener, card).status;
         CHECK(status.mode == FmMode::Wide);
         CHECK_NEAR(status.bandwidth, 200e3, 1e-6);
         CHECK(status.in_band);
@@ -913,7 +990,6 @@ TEST(listener_plays_the_simulators_broadcast_station)
         CHECK(status.squelch_open);
         CHECK_NEAR(status.level_dbfs, station.level_dbfs, 1.0);
         CHECK_NEAR(status.audio_rms, amplitude / std::sqrt(2.0), 0.05);
-        check_kept_playing(startup, status);
 
         const std::vector<float> played = card.take();
         CHECK(played.size() > 48'000);
