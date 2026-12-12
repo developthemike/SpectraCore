@@ -1,6 +1,7 @@
 #include "app/app.hpp"
 
 #include <algorithm>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -11,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "gfx/vk_context.hpp"  // pulls in vulkan.h, which must precede glfw3.h
@@ -86,10 +88,243 @@ struct ViewSettings {
     bool  max_hold    = false;
     bool  labels      = true;
 
-    bool paused     = false;
-    bool show_panel = true;
-    bool show_help  = false;
+    bool paused        = false;
+    bool show_panel    = true;   // the interface: toolbar and panels (H)
+    bool show_settings = true;   // the settings panel at the left
+    bool show_help     = false;
 };
+
+// The interface is docked around the plot: a toolbar along the top, the
+// settings at the left, the listening panel at the right, and the transcript
+// under the plot.  Their sizes, before the user-interface scale, and the
+// width of the edge that resizes a panel.
+constexpr float kToolbarPadX      = 8.0f;
+constexpr float kToolbarPadY      = 6.0f;
+constexpr float kSettingsWidth    = 282.0f;
+constexpr float kListenWidth      = 324.0f;
+constexpr float kTranscriptHeight = 196.0f;
+constexpr float kDockEdge         = 6.0f;
+constexpr float kStatusPadY       = 4.0f;  // above and below the status line, with the interface hidden
+
+const ImVec4 kAccent(0.18f, 0.62f, 0.86f, 1.0f);
+const ImVec4 kAmber(1.0f, 0.75f, 0.3f, 1.0f);
+const ImVec4 kGreen(0.45f, 0.85f, 0.55f, 1.0f);
+const ImVec4 kWarning(1.0f, 0.55f, 0.25f, 1.0f);
+
+// A part of the window, as fractions of its width and height.
+struct Region {
+    float x0 = 0.0f, y0 = 0.0f, x1 = 1.0f, y1 = 1.0f;
+
+    float width() const { return x1 - x0; }
+    float height() const { return y1 - y0; }
+};
+
+// How far the interface reaches into the window from each edge, in
+// user-interface units.
+struct Insets {
+    float left = 0.0f, top = 0.0f, right = 0.0f, bottom = 0.0f;
+};
+
+// The part of a window `size` big that the interface leaves free for the plot
+// - but a third of the window each way at least: in a small window the panels
+// cover part of the plot rather than squeeze it to nothing.
+Region free_region(const Insets& insets, ImVec2 size)
+{
+    if (size.x <= 0.0f || size.y <= 0.0f)
+        return {};
+    const auto span = [](float lo, float hi, float total) {
+        const float least = total / 3.0f;
+        if (hi - lo < least) {
+            lo = std::max(0.5f * (lo + hi - least), 0.0f);
+            hi = std::min(lo + least, total);
+            lo = hi - least;
+        }
+        return std::pair<float, float>(lo / total, hi / total);
+    };
+    const auto x = span(insets.left, size.x - insets.right, size.x);
+    const auto y = span(insets.top, size.y - insets.bottom, size.y);
+    return {x.first, y.first, x.second, y.second};
+}
+
+// A button that stays lit while `on`; true when it is clicked.
+bool toggle_button(const char* label, bool on, const ImVec4& lit = kAccent)
+{
+    if (on) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(lit.x, lit.y, lit.z, 0.55f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(lit.x, lit.y, lit.z, 0.72f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(lit.x, lit.y, lit.z, 0.9f));
+    }
+    const bool clicked = ImGui::Button(label);
+    if (on)
+        ImGui::PopStyleColor(3);
+    return clicked;
+}
+
+float button_width(const char* label)
+{
+    return ImGui::CalcTextSize(label, nullptr, true).x + 2.0f * ImGui::GetStyle().FramePadding.x;
+}
+
+// Starts a row of a panel with its label in a column of its own, `column`
+// wide.  What follows fills the rest of the row: a control, `framed`, which
+// the label lines up with, or text.
+void row_label(const char* label, float column, bool framed = true)
+{
+    const float x = ImGui::GetCursorPosX();
+    if (framed)
+        ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(label);
+    ImGui::SameLine(x + column);
+    if (framed)
+        ImGui::SetNextItemWidth(-FLT_MIN);
+}
+
+// Lays out groups of controls from left to right, going on in a new row when
+// the next group would not fit in what is left of this one.
+class Flow {
+public:
+    Flow()
+        : right_(ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x),
+          gap_(2.0f * ImGui::GetStyle().ItemSpacing.x)
+    {}
+
+    // Before a group of controls `width` wide (one item, or a BeginGroup()).
+    void next(float width)
+    {
+        if (rows_ == 0)
+            rows_ = 1;
+        else if (room() >= width)
+            ImGui::SameLine(0.0f, gap_);
+        else
+            ++rows_;
+    }
+    // What the row has left after the last group.
+    float room() const { return right_ - ImGui::GetItemRectMax().x - gap_; }
+    float right() const { return right_; }
+    float gap() const { return gap_; }
+    int   rows() const { return rows_; }
+
+private:
+    float right_;
+    float gap_;
+    int   rows_ = 0;
+};
+
+// A piece of how the stream is doing, for the line along the top: the more it
+// matters, the higher its rank, and what must be seen has kMustSee.
+struct StatusItem {
+    std::string text;
+    ImVec4      colour;
+    int         rank;
+};
+constexpr int kMustSee = 9;
+
+float items_width(const std::vector<StatusItem>& items, float gap)
+{
+    float sum = 0.0f;
+    for (const StatusItem& item : items)
+        sum += ImGui::CalcTextSize(item.text.c_str()).x + gap;
+    return items.empty() ? 0.0f : sum - gap;
+}
+
+// As many of the items as fit in `room`, `gap` apart, in their order: what
+// matters least is left out first.
+std::vector<StatusItem> fit_items(std::vector<StatusItem> items, float room, float gap)
+{
+    while (!items.empty() && items_width(items, gap) > room)
+        items.erase(std::min_element(items.begin(), items.end(),
+                                     [](const StatusItem& a, const StatusItem& b) { return a.rank < b.rank; }));
+    return items;
+}
+
+// The items in a row from the cursor, as one group: lined up with framed
+// controls if `framed`.
+void draw_items(const std::vector<StatusItem>& items, float gap, bool framed)
+{
+    ImGui::BeginGroup();
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0)
+            ImGui::SameLine(0.0f, gap);
+        if (framed)
+            ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(items[i].colour, "%s", items[i].text.c_str());
+    }
+    ImGui::EndGroup();
+}
+
+constexpr ImGuiWindowFlags kDockFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                                        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollWithMouse |
+                                        ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoFocusOnAppearing;
+
+enum class Dock { Left, Right, Bottom };
+
+// Begins a panel docked at an edge of the window, `size` big at `pos`: no
+// title bar, square corners, and its content scrolling on its own.  The edge
+// it shares with the plot can be dragged to resize it - `extent` is its width,
+// for Dock::Bottom its height, kept between `lo` and `hi` - and a double click
+// on that edge brings back `initial`.  Close it with end_dock().
+void begin_dock(const char* name, Dock dock, ImVec2 pos, ImVec2 size, float& extent, float lo, float hi,
+                float initial, float scale)
+{
+    ImGui::SetNextWindowPos(pos);
+    ImGui::SetNextWindowSize(size);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::Begin(name, nullptr, kDockFlags);
+    ImGui::PopStyleVar(3);
+
+    // The edge towards the plot, and the content beside it.
+    const float edge = std::min(kDockEdge * scale, dock == Dock::Bottom ? size.y : size.x);
+    ImVec2      edge_pos(0.0f, 0.0f), edge_size(edge, size.y), content_pos(edge, 0.0f);
+    if (dock == Dock::Left) {
+        edge_pos    = ImVec2(size.x - edge, 0.0f);
+        content_pos = ImVec2(0.0f, 0.0f);
+    } else if (dock == Dock::Bottom) {
+        edge_size   = ImVec2(size.x, edge);
+        content_pos = ImVec2(0.0f, edge);
+    }
+    ImGui::SetCursorPos(edge_pos);
+    ImGui::InvisibleButton("##edge", edge_size);
+    const bool hovered = ImGui::IsItemHovered(), dragged = ImGui::IsItemActive();
+    if (hovered || dragged)
+        ImGui::SetMouseCursor(dock == Dock::Bottom ? ImGuiMouseCursor_ResizeNS : ImGuiMouseCursor_ResizeEW);
+    if (dragged) {
+        const ImVec2 mouse  = ImGui::GetIO().MousePos;
+        const float  wanted = dock == Dock::Left    ? mouse.x - pos.x
+                              : dock == Dock::Right ? pos.x + size.x - mouse.x
+                                                    : pos.y + size.y - mouse.y;
+        extent = std::clamp(wanted + 0.5f * edge, lo, hi);
+    }
+    if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+        extent = initial;
+
+    // A line along it, lit while the mouse is on it.
+    const ImVec2 a(ImGui::GetWindowPos().x + edge_pos.x, ImGui::GetWindowPos().y + edge_pos.y);
+    const float  line = (hovered || dragged ? 2.0f : 1.0f) * scale;
+    const ImU32  colour =
+        ImGui::GetColorU32(dragged ? ImGuiCol_SeparatorActive : hovered ? ImGuiCol_SeparatorHovered : ImGuiCol_Separator);
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    if (dock == Dock::Left)
+        draw->AddLine(ImVec2(a.x + edge - 0.5f * line, a.y), ImVec2(a.x + edge - 0.5f * line, a.y + size.y), colour, line);
+    else if (dock == Dock::Right)
+        draw->AddLine(ImVec2(a.x + 0.5f * line, a.y), ImVec2(a.x + 0.5f * line, a.y + size.y), colour, line);
+    else
+        draw->AddLine(ImVec2(a.x, a.y + 0.5f * line), ImVec2(a.x + size.x, a.y + 0.5f * line), colour, line);
+
+    const ImVec2 content_size(std::max(dock == Dock::Bottom ? size.x : size.x - edge, 1.0f),
+                              std::max(dock == Dock::Bottom ? size.y - edge : size.y, 1.0f));
+    ImGui::SetCursorPos(content_pos);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * scale, 8.0f * scale));
+    ImGui::BeginChild("##content", content_size, ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::PopStyleVar();
+}
+
+void end_dock()
+{
+    ImGui::EndChild();
+    ImGui::End();
+}
 
 // The trunk follower's clock, in seconds.
 double follow_clock()
@@ -173,6 +408,7 @@ private:
     // Listening
     void set_listening(bool on);
     void toggle_listening();
+    void toggle_scanning();
     void start_scanning();
     void skip_signal();
     void stop_scanning();
@@ -199,18 +435,26 @@ private:
     bool   listen_wide() const;
 
     // Drawing
-    void draw_panel();
+    void draw_interface();
+    void draw_toolbar();
+    void draw_toolbar_status(Flow& flow);
+    std::vector<StatusItem> status_items(bool hidden);
+    void                    status_tooltip();
+    float                   status_line_height() const;
+    void draw_settings_panel();
+    void update_plot_area(float dt);
+    float toolbar_height(int rows) const;
     void draw_status();
     void draw_help();
     void draw_axis_labels();
-    void draw_listen_window();
+    void draw_listen_panel();
     [[maybe_unused]] void draw_audio_plot();  // only with audio
     [[maybe_unused]] void draw_dmr_status();  // likewise
     [[maybe_unused]] void draw_p25_status();  // likewise
     [[maybe_unused]] void draw_p25_phase2_status();  // likewise
     [[maybe_unused]] void draw_following();  // likewise
     [[maybe_unused]] void draw_channel_scan();  // likewise
-    void draw_transcript_window();
+    void draw_transcript_panel();
     std::string           digital_filter_name() const;
     void draw_listen_label();
     void build_lines();
@@ -220,6 +464,8 @@ private:
     Mat4        view_projection() const;
     float       aspect() const;
     float       plot_aspect() const;
+    float       lens_aspect() const;
+    ViewMargins view_margins(ViewPreset preset) const;
     float       column_phase() const;
 
     Options  options_;
@@ -290,12 +536,24 @@ private:
     ViewSettings view_;
     Camera       camera_;
     ViewPreset   preset_ = ViewPreset::Perspective;
-    float        panel_fraction_ = 0.0f;  // part of the window width covered by the docked panel
-    float        lens_shift_     = 0.0f;  // smoothed horizontal shift of the picture, in NDC
+    // The interface around the plot: how far it reaches in from each edge this
+    // frame, the panels' sizes (the user can drag their edges), and the rows
+    // the toolbar's controls took (they wrap in a narrow window).
+    Insets insets_;
+    float  settings_width_    = kSettingsWidth;
+    float  listen_width_      = kListenWidth;
+    float  transcript_height_ = kTranscriptHeight;
+    int    toolbar_rows_      = 1;
+    // Where the plot goes: the part of the window the interface leaves free;
+    // and where it is drawn, which follows smoothly as panels come and go.
+    Region plot_area_;
+    Region lens_;
+    ImVec2 display_size_{0.0f, 0.0f};  // to tell a resized window
     // A preset view keeps framing the plot (window resized, panel toggled, plot
     // reshaped) until the user moves the camera.
     bool         camera_untouched_ = true;
     float        framed_aspect_ = 0.0f, framed_height_ = 0.0f, framed_depth_ = 0.0f;
+    ViewMargins  framed_margins_;
 
     std::vector<LineInstance> lines_;
     std::vector<AxisLabel>    labels_;
@@ -445,13 +703,23 @@ App::App(const Options& options)
 
     tune_mhz_ = pipeline_.source().frequency() / 1e6;
     gain_db_  = static_cast<int>(std::lround(pipeline_.source().gain()));
-    // The panel is docked at the left when the first frame is drawn; frame the
-    // plot for that layout straight away.
-    if (view_.show_panel) {
+    // The toolbar and the settings panel are there when the first frame is
+    // drawn; frame the plot for that layout straight away.
+    settings_width_    = kSettingsWidth * imgui_->ui_scale();
+    listen_width_      = kListenWidth * imgui_->ui_scale();
+    transcript_height_ = kTranscriptHeight * imgui_->ui_scale();
+    {
         int window_width = 0, window_height = 0;
         glfwGetWindowSize(window_.get(), &window_width, &window_height);
-        panel_fraction_ = lens_shift_ =
-            std::clamp(342.0f * imgui_->ui_scale() / static_cast<float>(std::max(window_width, 1)), 0.0f, 0.6f);
+        Insets insets;
+        if (view_.show_panel) {
+            insets.top  = toolbar_height(1);
+            insets.left = view_.show_settings ? settings_width_ : 0.0f;
+        } else {
+            insets.top = status_line_height();
+        }
+        display_size_ = ImVec2(static_cast<float>(window_width), static_cast<float>(window_height));
+        plot_area_ = lens_ = free_region(insets, display_size_);
     }
     apply_view(options_.view == "top" ? ViewPreset::Top : options_.view == "front" ? ViewPreset::Front
                                                                                  : ViewPreset::Perspective);
@@ -583,19 +851,80 @@ float App::aspect() const
     return extent.height > 0 ? static_cast<float>(extent.width) / static_cast<float>(extent.height) : 1.0f;
 }
 
-// Aspect ratio of the part of the window that the control panel leaves free.
+// Aspect ratio of the part of the window that the interface leaves free: what
+// a preset view frames the plot for.
 float App::plot_aspect() const
 {
-    return aspect() * std::max(0.3f, 1.0f - panel_fraction_);
+    return aspect() * plot_area_.width() / std::max(plot_area_.height(), 1e-3f);
 }
 
-// The camera transform, with the picture shifted sideways so that the plot is
-// centred in the area next to the control panel rather than behind it.
+// The same of where the plot is drawn, as it follows that part.
+float App::lens_aspect() const
+{
+    return aspect() * lens_.width() / std::max(lens_.height(), 1e-3f);
+}
+
+// Room around the plot for its axis labels in a preset view, as fractions of
+// the part of the window the plot gets.  The labels keep the font's size
+// whatever the size of the window, so this is worked out from that: room for
+// the text beyond the tick marks, at the distance the axes put it there.
+ViewMargins App::view_margins(ViewPreset preset) const
+{
+    const ImGuiStyle& style  = ImGui::GetStyle();
+    const float       line   = style.FontSizeBase * style.FontScaleMain * style.FontScaleDpi;
+    const float       glyph  = 0.55f * line;  // the width of a character, about
+    const float       clear  = 0.5f * line;   // between the plot and the edge, where there is nothing
+    const float       width  = std::max(plot_area_.width() * display_size_.x, 1.0f);
+    const float       height = std::max(plot_area_.height() * display_size_.y, 1.0f);
+
+    float left = clear, top = clear, right = clear, bottom = clear, title = clear;
+    if (view_.labels) {
+        const float time_labels  = 6.0f * glyph + 0.75f * line;  // "10.0 s"
+        const float level_labels = 5.0f * glyph + 0.75f * line;  // "-42.5"
+        const float half_freq    = 3.5f * glyph + 0.3f * line;   // a frequency label centred on an end
+        bottom                   = 2.0f * line;
+        title                    = 3.6f * line;
+        switch (preset) {
+        case ViewPreset::Perspective:
+            left  = time_labels;
+            right = level_labels;
+            title = 4.4f * line;  // set off at an angle, under the middle of the front edge
+            break;
+        case ViewPreset::Top:
+            left  = time_labels;
+            top   = 0.8f * line;  // the latest label, centred on the far edge
+            right = half_freq;
+            break;
+        case ViewPreset::Front:
+            left  = level_labels;
+            top   = 1.9f * line;  // the level axis' title above it
+            right = half_freq;
+            break;
+        }
+    }
+    return {left / width, top / height, right / width, bottom / height, title / height, kTickLength * kPlotWidth};
+}
+
+// The camera transform, with the picture fitted into the part of the window
+// that the interface leaves free rather than spread behind it: the camera's
+// view of [-1, 1] each way lands on that rectangle.
 Mat4 App::view_projection() const
 {
-    Mat4 shift;
-    shift.at(0, 3) = lens_shift_;  // clip.x += shift * clip.w
-    return shift * camera_.projection(aspect()) * camera_.view();
+    Mat4 lens;  // clip.xy = scale * clip.xy + offset * clip.w
+    lens.at(0, 0) = lens_.width();
+    lens.at(0, 3) = lens_.x0 + lens_.x1 - 1.0f;
+    lens.at(1, 1) = lens_.height();
+    lens.at(1, 3) = lens_.y0 + lens_.y1 - 1.0f;
+    return lens * camera_.projection(lens_aspect()) * camera_.view();
+}
+
+// The height of the toolbar with its controls in `rows` rows.
+float App::toolbar_height(int rows) const
+{
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float       frame = style.FontSizeBase * style.FontScaleMain * style.FontScaleDpi + 2.0f * style.FramePadding.y;
+    return static_cast<float>(rows) * (frame + style.ItemSpacing.y) - style.ItemSpacing.y +
+           2.0f * kToolbarPadY * imgui_->ui_scale();
 }
 
 // Where column 0 sits within its cell; see SpectrumEngine::column_frequency().
@@ -783,7 +1112,9 @@ void App::show_rows(float dt)
 void App::apply_view(ViewPreset preset)
 {
     preset_           = preset;
-    camera_           = make_view(preset, kPlotWidth, view_.plot_height, view_.plot_depth, plot_aspect());
+    framed_margins_   = view_margins(preset);
+    camera_           = make_view(preset, kPlotWidth, view_.plot_height, view_.plot_depth, plot_aspect(),
+                                  framed_margins_);
     camera_untouched_ = true;
     framed_aspect_    = plot_aspect();
     framed_height_    = view_.plot_height;
@@ -1304,10 +1635,11 @@ bool App::surface_under(float window_x, float window_y, Vec3& hit, Vec3* entry) 
     if (io.DisplaySize.x <= 0.0f || io.DisplaySize.y <= 0.0f)
         return false;
 
-    const float ndc_x = 2.0f * window_x / io.DisplaySize.x - 1.0f - lens_shift_;
-    const float ndc_y = 2.0f * window_y / io.DisplaySize.y - 1.0f;
+    // Where the point lies in the camera's view (see view_projection()).
+    const float ndc_x = 2.0f * (window_x / io.DisplaySize.x - lens_.x0) / std::max(lens_.width(), 1e-3f) - 1.0f;
+    const float ndc_y = 2.0f * (window_y / io.DisplaySize.y - lens_.y0) / std::max(lens_.height(), 1e-3f) - 1.0f;
     Vec3 origin, dir;
-    camera_.ray(ndc_x, ndc_y, aspect(), origin, dir);
+    camera_.ray(ndc_x, ndc_y, lens_aspect(), origin, dir);
 
     // Clip the ray to the box that contains the surface.
     const float column_width = kPlotWidth / static_cast<float>(columns_);
@@ -1457,7 +1789,7 @@ void App::handle_input()
                 choose_channel_at(io.MousePos.x, io.MousePos.y, false);
         } else if (pan_drag) {
             if (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f) {
-                camera_.pan(io.MouseDelta.x, io.MouseDelta.y, io.DisplaySize.y);
+                camera_.pan(io.MouseDelta.x, io.MouseDelta.y, io.DisplaySize.y * lens_.height());
                 camera_untouched_ = false;
             }
         } else if (ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
@@ -1518,14 +1850,8 @@ void App::handle_input()
     }
     if (pressed(ImGuiKey_L))
         toggle_listening();
-    if (pressed(ImGuiKey_S)) {
-        if (scanning() || channel_scanning()) {
-            stop_scanning();
-            toast("Scanning off: staying on this channel");
-        } else {
-            start_scanning();
-        }
-    }
+    if (pressed(ImGuiKey_S))
+        toggle_scanning();
     if (pressed(ImGuiKey_N) && (scanning() || channel_scanning()))
         skip_signal();
     if (pressed(ImGuiKey_P) || pressed(ImGuiKey_F12))
@@ -1615,6 +1941,17 @@ void App::toggle_listening()
         set_listening(false);
     else
         start_scanning();
+}
+
+// The S key and the Scan button: scanning off stays on the channel it is on.
+void App::toggle_scanning()
+{
+    if (scanning() || channel_scanning()) {
+        stop_scanning();
+        toast("Scanning off: staying on this channel");
+    } else {
+        start_scanning();
+    }
 }
 
 // Listens by scanning: the scanner finds the signals, the listener plays them.
@@ -2203,342 +2540,540 @@ void App::draw_listen_label()
 // User interface
 // ---------------------------------------------------------------------------
 
-void App::draw_panel()
+// The interface around the plot, docked at the edges of the window: the
+// toolbar first, then the panels at the sides, then the transcript between
+// them.  Each says how far it reaches in, for the plot to keep clear of it.
+void App::draw_interface()
 {
-    IqSource&              source = pipeline_.source();
-    SpectrumEngine&        engine = pipeline_.engine();
-    const SourceInfo&      info   = source.info();
-    const AcquisitionStats acq    = pipeline_.acquisition().stats();
-    const EngineStats      es     = engine.stats();
-    const float            scale  = imgui_->ui_scale();
-
-    // Fixed width; the height follows the content and scrolls in a short window.
-    const float panel_width = 330.0f * scale;
-    const float max_height  = std::max(120.0f * scale, ImGui::GetIO().DisplaySize.y - 24.0f * scale);
-    ImGui::SetNextWindowPos(ImVec2(12.0f * scale, 12.0f * scale), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSizeConstraints(ImVec2(panel_width, 0.0f), ImVec2(panel_width, max_height));
-    if (!ImGui::Begin("Spectrogram", &view_.show_panel,
-                      ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::End();
+    insets_ = {};
+    if (!view_.show_panel) {
+        insets_.top = status_line_height();  // see draw_status()
         return;
     }
-    // While the panel sits at the left edge, the plot is centred in what remains.
-    {
-        const ImVec2 pos  = ImGui::GetWindowPos();
-        const ImVec2 size = ImGui::GetWindowSize();
-        const float  display_width = ImGui::GetIO().DisplaySize.x;
-        if (pos.x < 40.0f * scale && display_width > 1.0f)
-            panel_fraction_ = std::clamp((pos.x + size.x) / display_width, 0.0f, 0.6f);
+    draw_toolbar();
+    if (view_.show_settings)
+        draw_settings_panel();
+    draw_listen_panel();
+    draw_transcript_panel();
+}
+
+// The plot goes where the interface leaves the window free.  Where it is drawn
+// glides there as panels come and go, but jumps when the window itself
+// changes size (and at the start), so that it never trails behind.
+void App::update_plot_area(float dt)
+{
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    if (display.x <= 0.0f || display.y <= 0.0f)
+        return;
+    plot_area_         = free_region(insets_, display);
+    const bool resized = display.x != display_size_.x || display.y != display_size_.y;
+    display_size_      = display;
+    if (resized || frames_drawn_ < 2) {
+        lens_ = plot_area_;
+        return;
     }
-    ImGui::PushItemWidth(-110.0f * scale);
+    const float k = 1.0f - std::exp(-dt * 10.0f);
+    lens_.x0 += (plot_area_.x0 - lens_.x0) * k;
+    lens_.y0 += (plot_area_.y0 - lens_.y0) * k;
+    lens_.x1 += (plot_area_.x1 - lens_.x1) * k;
+    lens_.y1 += (plot_area_.y1 - lens_.y1) * k;
+}
 
-    // ---- Radio ----
-    ImGui::SeparatorText("Radio");
-    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-    ImGui::TextWrapped("%s", info.description.c_str());
-    ImGui::PopStyleColor();
+// The toolbar along the top: what is used all the time - tuning, gain, the
+// view, listening - and at the right, how the stream is doing.  Its groups of
+// controls go on in another row when the window is too narrow for one.
+void App::draw_toolbar()
+{
+    const ImGuiIO&    io     = ImGui::GetIO();
+    const ImGuiStyle& style  = ImGui::GetStyle();
+    const float       scale  = imgui_->ui_scale();
+    IqSource&         source = pipeline_.source();
+    const SourceInfo& info   = source.info();
 
+    // As tall as the rows its controls took the last time.
+    const float height = toolbar_height(toolbar_rows_);
+    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+    ImGui::SetNextWindowSize(ImVec2(io.DisplaySize.x, height));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(kToolbarPadX * scale, kToolbarPadY * scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::Begin("##toolbar", nullptr, kDockFlags);
+    ImGui::PopStyleVar(3);
+    insets_.top = height;
+    ImGui::GetWindowDrawList()->AddLine(ImVec2(0.0f, height - 0.5f), ImVec2(io.DisplaySize.x, height - 0.5f),
+                                        ImGui::GetColorU32(ImGuiCol_Separator));
+
+    Flow        flow;
+    const float joint = std::max(1.0f, std::round(scale));  // between the buttons of one group
+
+    // The settings panel
+    flow.next(button_width("Settings"));
+    if (toggle_button("Settings", view_.show_settings))
+        view_.show_settings = !view_.show_settings;
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Show or hide the settings: radio, spectrum, level scale and display");
+
+    // Tuning and gain
+    const float tune_width = 150.0f * scale;
+    flow.next(tune_width + style.ItemInnerSpacing.x + ImGui::CalcTextSize("MHz").x);
     ImGui::BeginDisabled(!info.tunable);
     const double step_mhz = source.sample_rate() / 20.0 / 1e6;
-    if (ImGui::InputDouble("MHz", &tune_mhz_, step_mhz, step_mhz * 10.0, "%.4f",
-                           ImGuiInputTextFlags_EnterReturnsTrue))
+    ImGui::SetNextItemWidth(tune_width);
+    if (ImGui::InputDouble("MHz", &tune_mhz_, step_mhz, step_mhz * 10.0, "%.4f", ImGuiInputTextFlags_EnterReturnsTrue))
         tune_to(tune_mhz_ * 1e6);
     if (!ImGui::IsItemActive() && !ImGui::IsItemFocused())
         tune_mhz_ = source.frequency() / 1e6;
     ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("%s", info.tunable ? "Centre frequency: type it and press Enter, or step with Left / Right"
+                                             : "This source cannot be tuned");
 
+    const float gain_width = 132.0f * scale;
+    flow.next(gain_width);
     ImGui::BeginDisabled(!info.has_gain);
-    if (ImGui::SliderInt("Gain", &gain_db_, static_cast<int>(std::floor(info.gain_range.min)),
-                         static_cast<int>(std::ceil(info.gain_range.max)), "%d dB", ImGuiSliderFlags_AlwaysClamp))
+    ImGui::SetNextItemWidth(gain_width);
+    if (ImGui::SliderInt("##gain", &gain_db_, static_cast<int>(std::floor(info.gain_range.min)),
+                         static_cast<int>(std::ceil(info.gain_range.max)), "Gain %d dB", ImGuiSliderFlags_AlwaysClamp))
         set_gain(gain_db_);
     ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("%s", info.has_gain ? "Receiver gain (Up / Down)" : "This source has no gain to set");
 
-    ImGui::Text("Rate   %s  (measured %.3f M)", format_si(source.sample_rate(), "S/s").c_str(),
-                acq.measured_rate / 1e6);
-    const uint64_t lost = acq.lost_samples + acq.ring_dropped;
-    if (lost > 0 || acq.discontinuities > 0) {
-        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.25f, 1.0f), "Lost   %llu samples in %llu break(s)",
-                           static_cast<unsigned long long>(lost),
-                           static_cast<unsigned long long>(acq.discontinuities));
-    } else {
-        ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.55f, 1.0f), "Lost   0 samples");
+    // The view: the preset in use is lit
+    static const struct {
+        const char* label;
+        ViewPreset  preset;
+        const char* tip;
+    } kViews[] = {
+        {"3D", ViewPreset::Perspective, "3D view (1)"},
+        {"Top", ViewPreset::Top, "Top view: the 2D waterfall (2)"},
+        {"Front", ViewPreset::Front, "Front view: the spectrum (3)"},
+    };
+    float views_width = -joint;
+    for (const auto& view : kViews)
+        views_width += button_width(view.label) + joint;
+    flow.next(views_width);
+    ImGui::BeginGroup();
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(joint, style.ItemSpacing.y));
+    for (size_t i = 0; i < std::size(kViews); ++i) {
+        if (i > 0)
+            ImGui::SameLine();
+        if (toggle_button(kViews[i].label, preset_ == kViews[i].preset))
+            apply_view(kViews[i].preset);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", kViews[i].tip);
     }
-    ImGui::Text("Load   DSP %.0f %%   buffer %.1f %%", static_cast<double>(es.cpu_load) * 100.0,
-                acq.ring_fill * 100.0);
+    ImGui::PopStyleVar();
+    ImGui::EndGroup();
 
-    // ---- Spectrum ----
-    ImGui::SeparatorText("Spectrum");
-    SpectrumParams params  = engine.params();
-    bool           changed = false;
-
-    char preview[64];
-    std::snprintf(preview, sizeof(preview), "%d", params.fft_size);
-    if (ImGui::BeginCombo("FFT size", preview)) {
-        for (const int size : kFftSizes) {
-            char label[64];
-            std::snprintf(label, sizeof(label), "%d", size);
-            if (ImGui::Selectable(label, size == params.fft_size)) {
-                params.fft_size = size;
-                changed         = true;
-            }
-        }
-        ImGui::EndCombo();
-    }
-    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-    ImGui::Text("Resolution bandwidth %s%s", format_si(es.rbw_hz, "Hz").c_str(),
-                es.fft_size != params.fft_size ? "  (preparing...)" : "");
-    ImGui::PopStyleColor();
-
-    if (ImGui::BeginCombo("Window", window_name(params.window))) {
-        for (int i = 0; i < static_cast<int>(WindowType::Count); ++i) {
-            const WindowType type = static_cast<WindowType>(i);
-            if (ImGui::Selectable(window_name(type), type == params.window)) {
-                params.window = type;
-                changed       = true;
-            }
-        }
-        ImGui::EndCombo();
-    }
-
-    static const char* const kOverlapNames[] = {"None", "50 %", "75 %"};
-    static const int         kOverlapValues[] = {0, 50, 75};
-    int overlap_index = params.overlap_pct >= 63 ? 2 : params.overlap_pct >= 25 ? 1 : 0;
-    if (ImGui::Combo("Overlap", &overlap_index, kOverlapNames, 3)) {
-        params.overlap_pct = kOverlapValues[overlap_index];
-        changed            = true;
-    }
-
-    int detector = static_cast<int>(params.detector);
-    static const char* const kDetectorNames[] = {"Average (RMS)", "Peak"};
-    if (ImGui::Combo("Detector", &detector, kDetectorNames, 2)) {
-        params.detector = static_cast<Detector>(detector);
-        changed         = true;
-    }
-
-    float speed = static_cast<float>(params.rows_per_sec);
-    if (ImGui::SliderFloat("Speed", &speed, 2.0f, 1000.0f, "%.0f rows/s",
-                           ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) {
-        params.rows_per_sec = speed;
-        changed             = true;
-    }
-    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-    ImGui::Text("History %.1f s  (%.1f ms per row)", (history_ - 1) * row_period_, row_period_ * 1e3);
-    ImGui::PopStyleColor();
-
-    if (ImGui::Checkbox("Remove DC offset", &params.dc_block))
-        changed = true;
-    if (changed)
-        engine.set_params(params);
-
-    // ---- Level scale ----
-    ImGui::SeparatorText("Level");
-    float floor = view_.db_floor, ceiling = view_.db_ceiling;
-    if (ImGui::DragFloatRange2("Range", &floor, &ceiling, 0.5f, -200.0f, 20.0f, "%.0f dB", "%.0f dB",
-                               ImGuiSliderFlags_AlwaysClamp)) {
-        if (ceiling < floor + 5.0f)
-            ceiling = floor + 5.0f;
-        view_.db_floor      = floor;
-        view_.db_ceiling    = ceiling;
-        range_animating_    = false;
-        initial_auto_range_ = false;
-    }
-    if (ImGui::Button("Auto"))
-        auto_range();
-    ImGui::SameLine();
-    ImGui::Checkbox("Track", &view_.track_levels);
+    flow.next(button_width("Pause"));
+    if (toggle_button("Pause", view_.paused, kAmber))
+        view_.paused = !view_.paused;
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Keep fitting the scale to the noise floor and the strongest signal");
+        ImGui::SetTooltip("Hold the display still (Space); the radio keeps streaming");
 
-    // ---- Display ----
-    ImGui::SeparatorText("Display");
-    if (ImGui::BeginCombo("Colours", colormap_name(view_.colormap))) {
-        for (int i = 0; i < colormap_count(); ++i) {
-            if (ImGui::Selectable(colormap_name(i), i == view_.colormap))
-                view_.colormap = i;
-        }
-        ImGui::EndCombo();
-    }
-    ImGui::SliderFloat("Height", &view_.plot_height, 0.05f, 1.5f, "%.2f");
-    ImGui::SliderFloat("Depth", &view_.plot_depth, 0.6f, 6.0f, "%.1f");
-    ImGui::SliderFloat("Relief", &view_.relief, 0.0f, 1.0f, "%.2f");
-    ImGui::SliderFloat("Fade", &view_.fog, 0.0f, 1.0f, "%.2f");
-
-    ImGui::Checkbox("Walls", &view_.walls);
-    ImGui::SameLine();
-    ImGui::Checkbox("Grid", &view_.grid);
-    ImGui::SameLine();
-    ImGui::Checkbox("Labels", &view_.labels);
-    ImGui::Checkbox("Trace", &view_.trace);
-    ImGui::SameLine();
-    if (ImGui::Checkbox("Max hold", &view_.max_hold) && view_.max_hold)
-        std::fill(max_hold_.begin(), max_hold_.end(), kFloorDb);
-    if (view_.max_hold) {
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Reset"))
-            std::fill(max_hold_.begin(), max_hold_.end(), kFloorDb);
-    }
-
-    // ---- View ----
-    ImGui::SeparatorText("View");
-    if (ImGui::Button("3D"))
-        apply_view(ViewPreset::Perspective);
-    ImGui::SameLine();
-    if (ImGui::Button("Top (2D)"))
-        apply_view(ViewPreset::Top);
-    ImGui::SameLine();
-    if (ImGui::Button("Front"))
-        apply_view(ViewPreset::Front);
-    ImGui::SameLine();
-    ImGui::Checkbox("Pause", &view_.paused);
-
-    if (ImGui::Button("Screenshot"))
-        take_screenshot({});
-    ImGui::SameLine();
-    if (ImGui::Button("Help (F1)"))
-        view_.show_help = !view_.show_help;
 #if SPECTRO_HAVE_AUDIO
-    ImGui::SameLine();
-    bool listening = listen_.on;
-    if (ImGui::Checkbox("Listen", &listening))
+    // Listening
+    flow.next(button_width("Listen") + button_width("Scan") + button_width("Skip") + 2.0f * joint);
+    ImGui::BeginGroup();
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(joint, style.ItemSpacing.y));
+    if (toggle_button("Listen", listen_.on))
         toggle_listening();
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Play FM audio, narrowband or wideband (L).  It scans for signals\n"
                           "above a threshold; %s + click a signal in the plot to choose one.",
                           primary_modifier_name());
+    ImGui::SameLine();
+    if (toggle_button("Scan", scanning() || channel_scanning()))
+        toggle_scanning();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", channel_scan_wanted() ? "Scan the control channels listed, for one on the air (S)"
+                                                      : "Scan for signals, stopping on each in turn (S)");
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!scan_locked() && !channel_scanning());
+    if (ImGui::Button("Skip"))
+        skip_signal();
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Move on to the next signal while scanning (N)");
+    ImGui::PopStyleVar();
+    ImGui::EndGroup();
 #endif
 
-    ImGui::PopItemWidth();
+    flow.next(button_width("Help"));
+    if (toggle_button("Help", view_.show_help))
+        view_.show_help = !view_.show_help;
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Keys and mouse (F1)");
+
+    draw_toolbar_status(flow);
     ImGui::End();
 }
 
-// The controls of the channel being listened to, in a window of their own
-// that is only there while the audio is on.
-void App::draw_listen_window()
+// How the stream is doing, for the toolbar - or with the interface hidden, for
+// the line along the top, which then also says what the toolbar would.
+std::vector<StatusItem> App::status_items(bool hidden)
+{
+    IqSource&              source = pipeline_.source();
+    const AcquisitionStats acq    = pipeline_.acquisition().stats();
+    const uint64_t         lost   = acq.lost_samples + acq.ring_dropped;
+    const ImVec4           plain  = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+    const ImVec4           dim    = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+
+    std::vector<StatusItem> items;
+    char                    text[96];
+    if (view_.paused)
+        items.push_back({"PAUSED", kAmber, kMustSee});
+    if (hidden && listen_.on) {
+        if (scanning() && !scan_locked())
+            std::snprintf(text, sizeof(text), "Audio: scanning");
+        else
+            std::snprintf(text, sizeof(text), "Audio %.5f MHz%s", listen_.frequency / 1e6,
+                          scanning() ? " (scanning)" : "");
+        items.push_back({text, plain, 5});
+    }
+    if (hidden)
+        items.push_back({format_frequency(source.frequency()), plain, 6});
+    if (have_row_) {
+        const auto   peak_it  = std::max_element(latest_row_.begin(), latest_row_.end());
+        const int    peak_col = static_cast<int>(peak_it - latest_row_.begin());
+        const double peak_hz  = source.frequency() + SpectrumEngine::column_frequency(peak_col, columns_, fft_size_,
+                                                                                     source.sample_rate());
+        std::snprintf(text, sizeof(text), "Peak %.4f MHz  %.1f dBFS", peak_hz / 1e6, static_cast<double>(*peak_it));
+        items.push_back({text, plain, 4});
+    } else {
+        items.push_back({"Waiting for samples...", dim, 4});
+    }
+    items.push_back({format_si(source.sample_rate(), "S/s"), dim, 2});
+    std::snprintf(text, sizeof(text), "%.0f fps", 1.0 / static_cast<double>(frame_time_avg_));
+    items.push_back({text, dim, 1});
+    if (lost > 0) {
+        std::snprintf(text, sizeof(text), "%llu samples lost", static_cast<unsigned long long>(lost));
+        items.push_back({text, kWarning, kMustSee});
+    } else {
+        items.push_back({"no samples lost", kGreen, 3});
+    }
+    return items;
+}
+
+// The details, for a mouse over the status.
+void App::status_tooltip()
+{
+    IqSource&              source = pipeline_.source();
+    const AcquisitionStats acq    = pipeline_.acquisition().stats();
+    const EngineStats      es     = pipeline_.engine().stats();
+    ImGui::SetTooltip("%s, %s from the %s (measured %.3f MS/s)\n"
+                      "DSP load %.0f %%, buffer %.1f %%\n"
+                      "Lost: %llu samples in %llu break(s)\n"
+                      "%.0f frames per second",
+                      format_frequency(source.frequency()).c_str(), format_si(source.sample_rate(), "S/s").c_str(),
+                      source.info().kind.c_str(), acq.measured_rate / 1e6, static_cast<double>(es.cpu_load) * 100.0,
+                      acq.ring_fill * 100.0, static_cast<unsigned long long>(acq.lost_samples + acq.ring_dropped),
+                      static_cast<unsigned long long>(acq.discontinuities), 1.0 / static_cast<double>(frame_time_avg_));
+}
+
+// At the right of the toolbar: how the stream is doing.  When there is no room
+// for all of it, what matters least is left out first; what must be seen (a
+// pause, lost samples) goes in a row of its own if it does not fit.
+void App::draw_toolbar_status(Flow& flow)
+{
+    const std::vector<StatusItem> items = status_items(false);
+    const float                   gap   = flow.gap();
+    const auto                    musts = [](const std::vector<StatusItem>& list) {
+        return std::count_if(list.begin(), list.end(), [](const StatusItem& item) { return item.rank >= kMustSee; });
+    };
+    std::vector<StatusItem> shown    = fit_items(items, flow.room(), gap);
+    const bool              same_row = musts(shown) == musts(items);
+    if (!same_row)
+        shown = fit_items(items, flow.right() - ImGui::GetCursorScreenPos().x, gap);  // (the cursor starts a new row)
+    toolbar_rows_ = flow.rows() + (same_row ? 0 : 1);
+    if (shown.empty())
+        return;
+
+    if (same_row)
+        ImGui::SameLine();
+    ImGui::SetCursorScreenPos(ImVec2(flow.right() - items_width(shown, gap), ImGui::GetCursorScreenPos().y));
+    draw_items(shown, gap, true);
+    if (ImGui::IsItemHovered())
+        status_tooltip();
+}
+
+// The line along the top while the interface is hidden.
+float App::status_line_height() const
+{
+    const ImGuiStyle& style = ImGui::GetStyle();
+    return style.FontSizeBase * style.FontScaleMain * style.FontScaleDpi + 2.0f * kStatusPadY * imgui_->ui_scale();
+}
+
+// The settings panel at the left: the radio, how the spectrum is worked out,
+// the level scale and the display - what is set now and then.
+void App::draw_settings_panel()
+{
+    const ImGuiIO&         io     = ImGui::GetIO();
+    const ImGuiStyle&      style  = ImGui::GetStyle();
+    const float            scale  = imgui_->ui_scale();
+    IqSource&              source = pipeline_.source();
+    SpectrumEngine&        engine = pipeline_.engine();
+    const SourceInfo&      info   = source.info();
+    const AcquisitionStats acq    = pipeline_.acquisition().stats();
+    const EngineStats      es     = engine.stats();
+
+    const float lo    = 210.0f * scale;
+    const float hi    = std::max(lo, 0.45f * io.DisplaySize.x);
+    const float width = std::clamp(settings_width_, lo, hi);
+    begin_dock("##settings", Dock::Left, ImVec2(0.0f, insets_.top),
+               ImVec2(width, std::max(io.DisplaySize.y - insets_.top, 1.0f)), settings_width_, lo, hi,
+               kSettingsWidth * scale, scale);
+    insets_.left = width;
+    const float  column = ImGui::CalcTextSize("Detector").x + 2.0f * style.ItemInnerSpacing.x;
+    const ImVec4 dim    = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+
+    // ---- Radio ----
+    if (ImGui::CollapsingHeader("Radio", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::PushStyleColor(ImGuiCol_Text, dim);
+        ImGui::TextWrapped("%s", info.description.c_str());
+        ImGui::PopStyleColor();
+        row_label("Rate", column, false);
+        ImGui::Text("%s", format_si(source.sample_rate(), "S/s").c_str());
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Measured: %.3f MS/s", acq.measured_rate / 1e6);
+        row_label("Load", column, false);
+        ImGui::Text("DSP %.0f %%, buffer %.1f %%", static_cast<double>(es.cpu_load) * 100.0, acq.ring_fill * 100.0);
+        row_label("Lost", column, false);
+        const uint64_t lost = acq.lost_samples + acq.ring_dropped;
+        if (lost > 0 || acq.discontinuities > 0) {
+            ImGui::PushStyleColor(ImGuiCol_Text, kWarning);
+            ImGui::TextWrapped("%llu samples in %llu break(s)", static_cast<unsigned long long>(lost),
+                               static_cast<unsigned long long>(acq.discontinuities));
+            ImGui::PopStyleColor();
+        } else {
+            ImGui::TextColored(kGreen, "0 samples");
+        }
+    }
+
+    // ---- Spectrum ----
+    if (ImGui::CollapsingHeader("Spectrum", ImGuiTreeNodeFlags_DefaultOpen)) {
+        SpectrumParams params  = engine.params();
+        bool           changed = false;
+
+        char preview[64];
+        std::snprintf(preview, sizeof(preview), "%d", params.fft_size);
+        row_label("FFT size", column);
+        if (ImGui::BeginCombo("##fft", preview)) {
+            for (const int size : kFftSizes) {
+                char label[64];
+                std::snprintf(label, sizeof(label), "%d", size);
+                if (ImGui::Selectable(label, size == params.fft_size)) {
+                    params.fft_size = size;
+                    changed         = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+
+        row_label("Window", column);
+        if (ImGui::BeginCombo("##window", window_name(params.window))) {
+            for (int i = 0; i < static_cast<int>(WindowType::Count); ++i) {
+                const WindowType type = static_cast<WindowType>(i);
+                if (ImGui::Selectable(window_name(type), type == params.window)) {
+                    params.window = type;
+                    changed       = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+
+        static const char* const kOverlapNames[]  = {"None", "50 %", "75 %"};
+        static const int         kOverlapValues[] = {0, 50, 75};
+        int overlap_index = params.overlap_pct >= 63 ? 2 : params.overlap_pct >= 25 ? 1 : 0;
+        row_label("Overlap", column);
+        if (ImGui::Combo("##overlap", &overlap_index, kOverlapNames, 3)) {
+            params.overlap_pct = kOverlapValues[overlap_index];
+            changed            = true;
+        }
+
+        int detector = static_cast<int>(params.detector);
+        static const char* const kDetectorNames[] = {"Average (RMS)", "Peak"};
+        row_label("Detector", column);
+        if (ImGui::Combo("##detector", &detector, kDetectorNames, 2)) {
+            params.detector = static_cast<Detector>(detector);
+            changed         = true;
+        }
+
+        float speed = static_cast<float>(params.rows_per_sec);
+        row_label("Speed", column);
+        if (ImGui::SliderFloat("##speed", &speed, 2.0f, 1000.0f, "%.0f rows/s",
+                               ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) {
+            params.rows_per_sec = speed;
+            changed             = true;
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("How fast the waterfall moves (, and .)");
+
+        if (ImGui::Checkbox("Remove DC offset", &params.dc_block))
+            changed = true;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Cancel the spike the receiver leaves at the centre frequency;\n"
+                              "turn it off to look at a carrier right at the centre");
+
+        // What the settings come to.
+        ImGui::PushStyleColor(ImGuiCol_Text, dim);
+        ImGui::TextWrapped("RBW %s, history %.1f s%s", format_si(es.rbw_hz, "Hz").c_str(),
+                           (history_ - 1) * row_period_, es.fft_size != params.fft_size ? "  (preparing...)" : "");
+        ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Resolution bandwidth: the width of one bin of the FFT.\n"
+                              "History: the signal time the depth of the plot shows, %.1f ms per row.",
+                              row_period_ * 1e3);
+        if (changed)
+            engine.set_params(params);
+    }
+
+    // ---- Level scale ----
+    if (ImGui::CollapsingHeader("Level", ImGuiTreeNodeFlags_DefaultOpen)) {
+        float floor = view_.db_floor, ceiling = view_.db_ceiling;
+        row_label("Range", column);
+        if (ImGui::DragFloatRange2("##range", &floor, &ceiling, 0.5f, -200.0f, 20.0f, "%.0f dB", "%.0f dB",
+                                   ImGuiSliderFlags_AlwaysClamp)) {
+            if (ceiling < floor + 5.0f)
+                ceiling = floor + 5.0f;
+            view_.db_floor      = floor;
+            view_.db_ceiling    = ceiling;
+            range_animating_    = false;
+            initial_auto_range_ = false;
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("The levels at the bottom and the top of the scale, in dBFS");
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + column);
+        if (ImGui::Button("Auto"))
+            auto_range();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Fit the scale to the noise floor and the strongest signal (A)");
+        ImGui::SameLine();
+        ImGui::Checkbox("Track", &view_.track_levels);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Keep fitting the scale to the noise floor and the strongest signal");
+    }
+
+    // ---- Display ----
+    if (ImGui::CollapsingHeader("Display", ImGuiTreeNodeFlags_DefaultOpen)) {
+        row_label("Colours", column);
+        if (ImGui::BeginCombo("##colours", colormap_name(view_.colormap))) {
+            for (int i = 0; i < colormap_count(); ++i) {
+                if (ImGui::Selectable(colormap_name(i), i == view_.colormap))
+                    view_.colormap = i;
+            }
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("C / Shift + C: next / previous");
+
+        // The shape and shading of the plot: two sliders a row, each named in
+        // its frame.
+        const float half = 0.5f * (ImGui::GetContentRegionAvail().x - style.ItemSpacing.x);
+        ImGui::SetNextItemWidth(half);
+        ImGui::SliderFloat("##height", &view_.plot_height, 0.05f, 1.5f, "Height %.2f");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("How tall the levels stand");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        ImGui::SliderFloat("##depth", &view_.plot_depth, 0.6f, 6.0f, "Depth %.1f");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("How deep the history is drawn");
+        ImGui::SetNextItemWidth(half);
+        ImGui::SliderFloat("##relief", &view_.relief, 0.0f, 1.0f, "Relief %.2f");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("How strongly the surface is lit: 0 is flat colour");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        ImGui::SliderFloat("##fade", &view_.fog, 0.0f, 1.0f, "Fade %.2f");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("How strongly older rows fade into the background");
+
+        ImGui::Checkbox("Walls", &view_.walls);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("W");
+        ImGui::SameLine();
+        ImGui::Checkbox("Grid", &view_.grid);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("G");
+        ImGui::SameLine();
+        ImGui::Checkbox("Labels", &view_.labels);
+        ImGui::Checkbox("Trace", &view_.trace);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("The latest spectrum, along the front edge (T)");
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Max hold", &view_.max_hold) && view_.max_hold)
+            std::fill(max_hold_.begin(), max_hold_.end(), kFloorDb);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("The highest level each frequency has reached (M)");
+        if (view_.max_hold) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Reset"))
+                std::fill(max_hold_.begin(), max_hold_.end(), kFloorDb);
+        }
+    }
+
+    ImGui::Spacing();
+    if (ImGui::Button("Screenshot"))
+        take_screenshot({});
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Save the window as a PNG in the current directory (P)");
+    ImGui::SameLine();
+    if (ImGui::Button(fullscreen_ ? "Leave full screen###fullscreen" : "Full screen###fullscreen"))
+        toggle_fullscreen();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("F, F11");
+    end_dock();
+}
+
+// The listening panel at the right, there while the audio is on.  The
+// controls come first - the channel and how it is played, then scanning - so
+// that they stay put; then what the channel carries, which changes all the
+// time; then the channels voice was heard on, and the sound itself.
+void App::draw_listen_panel()
 {
 #if SPECTRO_HAVE_AUDIO
     if (!listen_.on)
         return;
-    const ImGuiIO& io     = ImGui::GetIO();
-    const float    scale  = imgui_->ui_scale();
-    const float    margin = 12.0f * scale;
-    const float    width  = 300.0f * scale;
-    Listener&      listener = pipeline_.listener();
+    const ImGuiIO&    io       = ImGui::GetIO();
+    const ImGuiStyle& style    = ImGui::GetStyle();
+    const float       scale    = imgui_->ui_scale();
+    Listener&         listener = pipeline_.listener();
 
-    // Top right, below the status box, where it hides the least of the plot.
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - margin, 132.0f * scale), ImGuiCond_FirstUseEver,
-                            ImVec2(1.0f, 0.0f));
-    ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(width, io.DisplaySize.y));
-    // (The "###" part keeps the window the same while its title changes.)
-    const bool wide = listen_wide();
-    bool       open = true;
-    if (ImGui::Begin(wide ? "Listen: wideband FM###listen" : "Listen: narrowband FM###listen", &open,
-                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::PushItemWidth(-80.0f * scale);
+    const float lo    = 240.0f * scale;
+    const float hi    = std::max(lo, 0.45f * io.DisplaySize.x);
+    const float width = std::clamp(listen_width_, lo, hi);
+    begin_dock("##listen", Dock::Right, ImVec2(io.DisplaySize.x - width, insets_.top),
+               ImVec2(width, std::max(io.DisplaySize.y - insets_.top, 1.0f)), listen_width_, lo, hi,
+               kListenWidth * scale, scale);
+    insets_.right      = width;
+    const float column = ImGui::CalcTextSize("Threshold").x + 2.0f * style.ItemInnerSpacing.x;
+    const bool  wide   = listen_wide();
 
-        // ---- Scanning ----
-        // (The "###" part keeps the check box the same while its label changes.)
-        bool scan = scanning() || channel_scanning();
-        if (ImGui::Checkbox(channel_scan_wanted() ? "Scan control channels (S)###scan" : "Scan for signals (S)###scan",
-                            &scan)) {
-            if (scan)
-                start_scanning();
-            else
-                stop_scanning();
-        }
-        if (channel_scan_wanted() && ImGui::IsItemHovered()) {
-            std::string listed;
-            for (const double hz : follower_.control_channels()) {
-                char line[32];
-                std::snprintf(line, sizeof(line), "\n  %.5f MHz", hz / 1e6);
-                listed += line;
-            }
-            ImGui::SetTooltip("P25 only, with control channels from --control-channels: try each in turn until\n"
-                              "one is heard to be a control channel, follow its calls, and when it goes quiet\n"
-                              "look again, from the next.  In this order:%s",
-                              listed.c_str());
-        }
-        if (channel_scanning()) {
-            draw_channel_scan();
-            ImGui::Separator();
-        }
-        if (scanning()) {
-            const Scanner::Status st = scanner_->status();
-            const ImVec4 green(0.45f, 0.85f, 0.55f, 1.0f), amber(1.0f, 0.75f, 0.3f, 1.0f);
-            switch (st.state) {
-            case Scanner::State::Searching:
-                if (st.warming_up || std::isnan(listen_.scan_threshold))
-                    ImGui::TextDisabled("Looking at the spectrum...");
-                else
-                    ImGui::TextColored(amber, "Searching: %zu signal(s) above the threshold",
-                                       scanner_->candidates().size());
-                break;
-            case Scanner::State::Receiving:
-                if (st.voice)
-                    ImGui::TextColored(green, "%s call: staying until it ends", st.p25 && !st.dmr ? "P25" : "DMR");
-                else if (scanner_->filtered() && st.wanted)
-                    ImGui::TextColored(amber, "%s, no call: moving on in %.1f s", st.p25 && !st.dmr ? "P25" : "DMR",
-                                       st.wait_left);
-                else if (scanner_->filtered())
-                    ImGui::TextColored(amber, "Not %s: moving on in %.1f s", digital_filter_name().c_str(),
-                                       st.wait_left);
-                else
-                    ImGui::TextColored(green, "Receiving %s FM, %.0f kHz wide", st.wide ? "wideband" : "narrowband",
-                                       st.occupied_hz / 1e3);
-                break;
-            case Scanner::State::Holding:
-                ImGui::TextColored(amber, "Signal gone: moving on in %.1f s", st.hold_left);
-                break;
-            case Scanner::State::Off:
-                break;
-            }
-
-            float threshold = std::isnan(listen_.scan_threshold) ? -60.0f : listen_.scan_threshold;
-            ImGui::BeginDisabled(std::isnan(listen_.scan_threshold));
-            if (ImGui::SliderFloat("Threshold", &threshold, -160.0f, 0.0f, "%.0f dBFS", ImGuiSliderFlags_AlwaysClamp)) {
-                listen_.scan_threshold = threshold;
-                scanner_->set_threshold(threshold);
-            }
-            ImGui::EndDisabled();
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("A signal's peak on the plot must reach this level (the amber plane).\n"
-                                  "Noise floor: %.0f dBFS", static_cast<double>(st.floor_dbfs));
-            float hang = static_cast<float>(listen_.scan_hang);
-            if (ImGui::SliderFloat("Hang", &hang, 0.0f, 10.0f, "%.1f s", ImGuiSliderFlags_AlwaysClamp)) {
-                listen_.scan_hang = hang;
-                scanner_->set_hang(hang);
-            }
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("How long to wait for a signal that has stopped before moving on");
-
-            ImGui::BeginDisabled(!scan_locked());
-            if (ImGui::Button("Skip (N)"))
-                skip_signal();
-            ImGui::EndDisabled();
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                ImGui::SetTooltip("Move on to the next signal, leaving this one out until the end of the list;\n"
-                                  "skipping the last one starts again from the first");
-            if (scanner_->lockouts() > 0) {
-                ImGui::SameLine();
-                ImGui::TextDisabled("%zu skipped", scanner_->lockouts());
-                ImGui::SameLine();
-                if (ImGui::SmallButton("Clear"))
-                    scanner_->clear_lockouts();
-            }
-            ImGui::Separator();
-        }
-
+    // ---- The channel, and how it is played ----
+    // (The "###" part keeps the header the same while its label changes.)
+    if (ImGui::CollapsingHeader(wide ? "Channel: wideband FM###channel" : "Channel: narrowband FM###channel",
+                                ImGuiTreeNodeFlags_DefaultOpen)) {
         // Typed frequencies are taken literally; the step buttons move by
         // 500 Hz, or by a 12.5 kHz channel with Ctrl held.
+        row_label("Frequency", column);
+        ImGui::SetNextItemWidth(-(ImGui::CalcTextSize("MHz").x + style.ItemInnerSpacing.x));
         if (ImGui::InputDouble("MHz", &listen_mhz_, 0.0005, 0.0125, "%.5f", ImGuiInputTextFlags_EnterReturnsTrue))
             listen_to(listen_mhz_ * 1e6, 0.0);
         if (!ImGui::IsItemActive() && !ImGui::IsItemFocused())
             listen_mhz_ = listen_.frequency / 1e6;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("A frequency typed here is taken as it is.\n"
+                              "%s + click or drag in the plot to choose a signal there.",
+                              primary_modifier_name());
 
         // The width also chooses the kind of FM.  Only what the stream can
         // carry is offered.
         char label[48];
         std::snprintf(label, sizeof(label), "%g kHz  %s", listen_bandwidth() / 1e3, wide ? "WFM" : "NFM");
-        if (ImGui::BeginCombo("Width", label)) {
+        row_label("Width", column);
+        if (ImGui::BeginCombo("##width", label)) {
             const auto group = [&](const char* title, FmMode mode, const double* widths, size_t count) {
                 if (!listener.supports(mode))
                     return;
@@ -2561,20 +3096,23 @@ void App::draw_listen_window()
         if (wide) {
             static const char* const kDeemphasisNames[] = {"75 \xC2\xB5s (the Americas)", "50 \xC2\xB5s (elsewhere)"};
             int choice = listen_.deemphasis < 62.5e-6 ? 1 : 0;
-            if (ImGui::Combo("De-emph.", &choice, kDeemphasisNames, 2)) {
+            row_label("De-emph.", column);
+            if (ImGui::Combo("##deemphasis", &choice, kDeemphasisNames, 2)) {
                 listen_.deemphasis = choice == 1 ? 50e-6 : 75e-6;
                 listener.set_deemphasis(listen_.deemphasis);
             }
         }
 
         int volume = static_cast<int>(std::lround(listen_.volume * 100.0f));
-        if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d %%", ImGuiSliderFlags_AlwaysClamp)) {
+        row_label("Volume", column);
+        if (ImGui::SliderInt("##volume", &volume, 0, 100, "%d %%", ImGuiSliderFlags_AlwaysClamp)) {
             listen_.volume = static_cast<float>(volume) / 100.0f;
             listener.set_volume(listen_.volume);
         }
 
         int boost = static_cast<int>(std::lround(listen_.boost_db));
-        if (ImGui::SliderInt("Boost", &boost, 0, static_cast<int>(Listener::kMaxBoostDb), boost == 0 ? "off" : "+%d dB",
+        row_label("Boost", column);
+        if (ImGui::SliderInt("##boost", &boost, 0, static_cast<int>(Listener::kMaxBoostDb), boost == 0 ? "off" : "+%d dB",
                              ImGuiSliderFlags_AlwaysClamp)) {
             listen_.boost_db = static_cast<float>(boost);
             listener.set_boost(listen_.boost_db);
@@ -2584,7 +3122,8 @@ void App::draw_listen_window()
                               "What would then go past full scale is turned down rather than clipped.");
 
         float squelch = std::max(listen_.squelch, kSquelchSliderOff);
-        if (ImGui::SliderFloat("Squelch", &squelch, kSquelchSliderOff, 0.0f,
+        row_label("Squelch", column);
+        if (ImGui::SliderFloat("##squelch", &squelch, kSquelchSliderOff, 0.0f,
                                squelch <= kSquelchSliderOff ? "off" : "%.0f dBFS", ImGuiSliderFlags_AlwaysClamp)) {
             listen_.squelch = squelch <= kSquelchSliderOff + 0.5f ? FmDemodulator::kSquelchOff : squelch;
             listener.set_squelch(listen_.squelch);
@@ -2592,6 +3131,7 @@ void App::draw_listen_window()
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Mute the audio while the channel is below this level");
 
+        // What to play.
         const char* const no_vocoder =
             listen_status_.vocoder ? "" : "\nThis build has no vocoder, so the voice is silent too (see the README).";
         if (ImGui::Checkbox("DMR only", &listen_.dmr_only)) {
@@ -2634,50 +3174,156 @@ void App::draw_listen_window()
             ImGui::SameLine();
             ImGui::Checkbox("Transcript", &show_transcript_);
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Show what is said in the DMR and P25 calls heard, as text\n"
+                ImGui::SetTooltip("Show what is said in the DMR and P25 calls heard, as text, under the plot\n"
                                   "(speech to text with Whisper, on this computer)");
         }
-        draw_following();
-        if ((listen_.dmr_only || listen_.p25_only) && scanning()) {
-            float hold = static_cast<float>(listen_.dmr_hold);
-            if (ImGui::SliderFloat("Hold", &hold, 1.0f, 60.0f, "%.0f s",
-                                   ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic)) {
-                listen_.dmr_hold = hold;
-                scanner_->set_dmr_hold(hold);
+    }
+
+    // ---- Scanning ----
+    const char* scan_state = "";
+    if (channel_scanning()) {
+        scan_state = ": control channels";
+    } else if (scanning()) {
+        switch (scanner_->status().state) {
+        case Scanner::State::Searching: scan_state = ": searching"; break;
+        case Scanner::State::Receiving: scan_state = ": receiving"; break;
+        case Scanner::State::Holding:   scan_state = ": holding"; break;
+        case Scanner::State::Off:       break;
+        }
+    }
+    char header[64];
+    std::snprintf(header, sizeof(header), "Scanning%s###scanning", scan_state);
+    if (ImGui::CollapsingHeader(header, ImGuiTreeNodeFlags_DefaultOpen)) {
+        // (The "###" part keeps the check box the same while its label changes.)
+        bool scan = scanning() || channel_scanning();
+        if (ImGui::Checkbox(channel_scan_wanted() ? "Scan control channels (S)###scan" : "Scan for signals (S)###scan",
+                            &scan)) {
+            if (scan)
+                start_scanning();
+            else
+                stop_scanning();
+        }
+        if (channel_scan_wanted() && ImGui::IsItemHovered()) {
+            std::string listed;
+            for (const double hz : follower_.control_channels()) {
+                char line[32];
+                std::snprintf(line, sizeof(line), "\n  %.5f MHz", hz / 1e6);
+                listed += line;
+            }
+            ImGui::SetTooltip("P25 only, with control channels from --control-channels: try each in turn until\n"
+                              "one is heard to be a control channel, follow its calls, and when it goes quiet\n"
+                              "look again, from the next.  In this order:%s",
+                              listed.c_str());
+        }
+        if (channel_scanning())
+            draw_channel_scan();
+        if (scanning()) {
+            const Scanner::Status st = scanner_->status();
+            switch (st.state) {
+            case Scanner::State::Searching:
+                if (st.warming_up || std::isnan(listen_.scan_threshold))
+                    ImGui::TextDisabled("Looking at the spectrum...");
+                else
+                    ImGui::TextColored(kAmber, "Searching: %zu signal(s) above the threshold",
+                                       scanner_->candidates().size());
+                break;
+            case Scanner::State::Receiving:
+                if (st.voice)
+                    ImGui::TextColored(kGreen, "%s call: staying until it ends", st.p25 && !st.dmr ? "P25" : "DMR");
+                else if (scanner_->filtered() && st.wanted)
+                    ImGui::TextColored(kAmber, "%s, no call: moving on in %.1f s", st.p25 && !st.dmr ? "P25" : "DMR",
+                                       st.wait_left);
+                else if (scanner_->filtered())
+                    ImGui::TextColored(kAmber, "Not %s: moving on in %.1f s", digital_filter_name().c_str(),
+                                       st.wait_left);
+                else
+                    ImGui::TextColored(kGreen, "Receiving %s FM, %.0f kHz wide", st.wide ? "wideband" : "narrowband",
+                                       st.occupied_hz / 1e3);
+                break;
+            case Scanner::State::Holding:
+                ImGui::TextColored(kAmber, "Signal gone: moving on in %.1f s", st.hold_left);
+                break;
+            case Scanner::State::Off:
+                break;
+            }
+
+            float threshold = std::isnan(listen_.scan_threshold) ? -60.0f : listen_.scan_threshold;
+            row_label("Threshold", column);
+            ImGui::BeginDisabled(std::isnan(listen_.scan_threshold));
+            if (ImGui::SliderFloat("##threshold", &threshold, -160.0f, 0.0f, "%.0f dBFS", ImGuiSliderFlags_AlwaysClamp)) {
+                listen_.scan_threshold = threshold;
+                scanner_->set_threshold(threshold);
+            }
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("A signal's peak on the plot must reach this level (the amber plane).\n"
+                                  "Noise floor: %.0f dBFS", static_cast<double>(st.floor_dbfs));
+            float hang = static_cast<float>(listen_.scan_hang);
+            row_label("Hang", column);
+            if (ImGui::SliderFloat("##hang", &hang, 0.0f, 10.0f, "%.1f s", ImGuiSliderFlags_AlwaysClamp)) {
+                listen_.scan_hang = hang;
+                scanner_->set_hang(hang);
             }
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("How long to stay on a DMR or P25 channel waiting for a call (and for the\n"
-                                  "next over after one ends) before moving on");
-        }
-        if (listen_.dmr_only || listen_.p25_only)
-            draw_heard_channels();
+                ImGui::SetTooltip("How long to wait for a signal that has stopped before moving on");
+            if (listen_.dmr_only || listen_.p25_only) {
+                float hold = static_cast<float>(listen_.dmr_hold);
+                row_label("Hold", column);
+                if (ImGui::SliderFloat("##hold", &hold, 1.0f, 60.0f, "%.0f s",
+                                       ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic)) {
+                    listen_.dmr_hold = hold;
+                    scanner_->set_dmr_hold(hold);
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("How long to stay on a DMR or P25 channel waiting for a call (and for the\n"
+                                      "next over after one ends) before moving on");
+            }
 
+            ImGui::BeginDisabled(!scan_locked());
+            if (ImGui::Button("Skip (N)"))
+                skip_signal();
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Move on to the next signal, leaving this one out until the end of the list;\n"
+                                  "skipping the last one starts again from the first");
+            if (scanner_->lockouts() > 0) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%zu skipped", scanner_->lockouts());
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Clear"))
+                    scanner_->clear_lockouts();
+            }
+        }
+    }
+
+    // ---- What the channel carries ----
+    if (ImGui::CollapsingHeader("Signal", ImGuiTreeNodeFlags_DefaultOpen)) {
+        draw_following();
         if (scanning() && !scan_locked()) {
-            // Nothing to report until the scanner finds something.
+            ImGui::TextDisabled("Nothing yet: the scanner is looking");
         } else if (!listen_in_band()) {
-            ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.25f, 1.0f), "Outside the received band");
+            ImGui::TextColored(kWarning, "Outside the received band");
         } else {
             ImGui::Text("Level  %.1f dBFS", static_cast<double>(listen_status_.level_dbfs));
             ImGui::SameLine();
             if (listen_status_.searching)
                 ImGui::TextDisabled("  finding the carrier");
             else if (listen_status_.dmr.present)
-                ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.55f, 1.0f), "  decoding DMR");
+                ImGui::TextColored(kGreen, "  decoding DMR");
             else if (listen_status_.p25.present || listen_status_.p25p2.present)
-                ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.55f, 1.0f), "  decoding P25");
+                ImGui::TextColored(kGreen, "  decoding P25");
             else if (listen_status_.dmr_only || listen_status_.p25_only)
                 ImGui::TextDisabled("  silent: not %s", digital_filter_name().c_str());
             else if (listen_status_.squelch_open)
-                ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.55f, 1.0f), "  playing");
+                ImGui::TextColored(kGreen, "  playing");
             else
                 ImGui::TextDisabled("  squelched");
-        }
-        // What kind of signal it is.
-        if (listen_in_band() && !(scanning() && !scan_locked())) {
+
+            // What kind of signal it is.
             const SignalClass& signal = listen_status_.signal;
             const ImVec4       colour = signal.digital() ? ImVec4(0.45f, 0.78f, 1.0f, 1.0f)
                                         : signal.kind == SignalKind::Analog || signal.kind == SignalKind::Broadcast
-                                            ? ImVec4(0.45f, 0.85f, 0.55f, 1.0f)
+                                            ? kGreen
                                             : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
             ImGui::PushStyleColor(ImGuiCol_Text, colour);
             ImGui::TextWrapped("%s", describe(signal).c_str());
@@ -2686,49 +3332,43 @@ void App::draw_listen_window()
                 ImGui::SetTooltip("What the signal looks like to the demodulator, judged half a second at a time:\n"
                                   "analog audio, or digital modulation with its symbol rate and deviation.\n"
                                   "DMR, P25 and POCSAG are named when their sync patterns are found.");
-            if (signal.kind != SignalKind::Analysing && signal.kind != SignalKind::Noise)
-                ImGui::TextDisabled("SNR %.0f dB", static_cast<double>(signal.snr_db));
             const std::string typical = typical_systems(signal);
-            if (!typical.empty()) {
-                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            if (signal.kind != SignalKind::Analysing && signal.kind != SignalKind::Noise)
+                ImGui::TextWrapped("SNR %.0f dB%s%s", static_cast<double>(signal.snr_db),
+                                   typical.empty() ? "" : "; typical of ", typical.c_str());
+            else if (!typical.empty())
                 ImGui::TextWrapped("Typical of %s", typical.c_str());
-                ImGui::PopStyleColor();
-            }
+            ImGui::PopStyleColor();
             draw_dmr_status();
             draw_p25_status();
             draw_p25_phase2_status();
         }
+    }
 
-        ImGui::SeparatorText("Audio");
+    // ---- The channels voice was heard on ----
+    if ((listen_.dmr_only || listen_.p25_only) && ImGui::CollapsingHeader("Voice heard on", ImGuiTreeNodeFlags_DefaultOpen))
+        draw_heard_channels();
+
+    // ---- The sound ----
+    if (ImGui::CollapsingHeader("Audio", ImGuiTreeNodeFlags_DefaultOpen)) {
         draw_audio_plot();
-
         if (listen_status_.underruns > 0 || listen_status_.dropped_iq > 0) {
-            ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.25f, 1.0f), "Gaps in the audio: %llu",
-                               static_cast<unsigned long long>(listen_status_.underruns));
+            ImGui::TextColored(kWarning, "Gaps in the audio: %llu", static_cast<unsigned long long>(listen_status_.underruns));
             if (listen_status_.dropped_iq > 0) {
                 ImGui::SameLine();
-                ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.25f, 1.0f), "  samples missed: %llu",
+                ImGui::TextColored(kWarning, "  samples missed: %llu",
                                    static_cast<unsigned long long>(listen_status_.dropped_iq));
             }
         }
-        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-        if (audio_)
-            ImGui::TextWrapped("%s", audio_->description().c_str());
-        ImGui::TextWrapped("%s + click or drag in the plot to choose a signal", primary_modifier_name());
-        ImGui::PopStyleColor();
-
-        ImGui::PopItemWidth();
     }
-    ImGui::End();
-    if (!open)
-        set_listening(false);
+    end_dock();
 #endif
 }
 
 // The channels DMR voice has been heard on; a click goes back to one.
 void App::draw_heard_channels()
 {
-    ImGui::SeparatorText("Voice heard on");
     const std::vector<HeardChannel>& channels = heard_.channels();
     if (channels.empty()) {
         ImGui::TextDisabled("No DMR or P25 voice heard yet");
@@ -2798,116 +3438,132 @@ void App::draw_heard_channels()
         listen_to_heard(chosen);
 }
 
-// What was said in the calls heard, as Whisper made it out: the latest at the top.
-void App::draw_transcript_window()
+// What was said in the calls heard, as Whisper made it out, the latest at the
+// top: a panel under the plot, between the panels at the sides.
+void App::draw_transcript_panel()
 {
 #if SPECTRO_HAVE_AUDIO
     if (!transcriber_ || !listen_.on || !show_transcript_)
         return;
-    const ImGuiIO& io     = ImGui::GetIO();
-    const float    scale  = imgui_->ui_scale();
-    const float    margin = 12.0f * scale;
-    const ImVec4   amber(1.0f, 0.75f, 0.3f, 1.0f), green(0.45f, 0.85f, 0.55f, 1.0f);
+    const ImGuiIO&    io    = ImGui::GetIO();
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float       scale = imgui_->ui_scale();
 
-    // Bottom right, beside the listening window.
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 2.0f * margin - 300.0f * scale, io.DisplaySize.y - 3.0f * margin),
-                            ImGuiCond_FirstUseEver, ImVec2(1.0f, 1.0f));
-    ImGui::SetNextWindowSize(ImVec2(500.0f * scale, 240.0f * scale), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Transcript", &show_transcript_, ImGuiWindowFlags_NoCollapse)) {
-        const TranscriberStatus st = transcriber_->status();
-        bool                    on = st.enabled;
-        if (ImGui::Checkbox("Transcribe", &on))
-            transcriber_->set_enabled(on);
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Speech to text of the DMR and P25 voice heard, an over at a time once it ends:\n"
-                              "%s, on this computer.  Off: what is said is let go.",
-                              st.model.c_str());
-        ImGui::SameLine();
-        switch (st.state) {
-        case TranscriberStatus::State::Loading:
-            ImGui::TextDisabled("loading %s...", st.model.c_str());
-            break;
-        case TranscriberStatus::State::Failed:
-            ImGui::PushStyleColor(ImGuiCol_Text, amber);
-            ImGui::TextWrapped("%s", st.error.c_str());
-            ImGui::PopStyleColor();
-            break;
-        case TranscriberStatus::State::Ready:
-            if (!listen_status_.vocoder)
-                ImGui::TextColored(amber, "no vocoder in this build: no voice to hear");
-            else if (st.busy || st.waiting > 0)
-                ImGui::TextColored(green, "transcribing%s", st.waiting > 0 ? (" (" + std::to_string(st.waiting) + " waiting)").c_str() : "");
-            else
-                ImGui::TextDisabled("%s", st.model.c_str());
-            if (st.speed > 0.0 && ImGui::IsItemHovered())
-                ImGui::SetTooltip("%.1f times as fast as the speech, lately", st.speed);
-            break;
-        }
-        if (st.dropped > 0) {
-            ImGui::SameLine();
-            ImGui::TextColored(amber, "%llu let go", static_cast<unsigned long long>(st.dropped));
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Overs that came faster than they could be transcribed");
-        }
-        ImGui::SameLine();
-        ImGui::BeginDisabled(transcripts_.empty());
-        if (ImGui::SmallButton("Copy")) {
-            std::string all;
-            for (const Transcript& t : transcripts_)
-                all += format_transcript(t) + "\n";
-            ImGui::SetClipboardText(all.c_str());
-            toast("Transcript copied");
-        }
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Clear##transcript"))
-            transcripts_.clear();
-        ImGui::EndDisabled();
+    const float lo     = 90.0f * scale;
+    const float hi     = std::max(lo, 0.6f * (io.DisplaySize.y - insets_.top));
+    const float height = std::clamp(transcript_height_, lo, hi);
+    begin_dock("##transcript", Dock::Bottom, ImVec2(insets_.left, io.DisplaySize.y - height),
+               ImVec2(std::max(io.DisplaySize.x - insets_.left - insets_.right, 1.0f), height), transcript_height_, lo,
+               hi, kTranscriptHeight * scale, scale);
+    insets_.bottom = height;
 
-        if (transcripts_.empty()) {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-            ImGui::TextWrapped("Nothing yet.  What is said in the DMR and P25 calls heard appears here, "
-                               "each over once it ends.");
-            ImGui::PopStyleColor();
-        } else if (ImGui::BeginTable("transcripts", 3,
-                                     ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit |
-                                         ImGuiTableFlags_BordersInnerV,
-                                     ImVec2(0.0f, ImGui::GetContentRegionAvail().y))) {
-            ImGui::TableSetupScrollFreeze(0, 1);
-            ImGui::TableSetupColumn("Time");
-            ImGui::TableSetupColumn("Who");
-            ImGui::TableSetupColumn("Said", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableHeadersRow();
-            for (size_t i = transcripts_.size(); i-- > 0;) {
-                const Transcript& t = transcripts_[i];
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn();
-                const std::tm local = local_time(static_cast<std::time_t>(std::floor(t.start)));
-                char          clock[16];
-                std::strftime(clock, sizeof(clock), "%H:%M:%S", &local);
-                ImGui::TextUnformatted(clock);
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("%.5f MHz, %s\n%.1f s of speech%s", t.frequency / 1e6,
-                                      transcript_channel(t).c_str(), t.seconds,
-                                      t.part > 0 ? " (a long over, continued)" : "");
-                ImGui::TableNextColumn();
-                const std::string who = transcript_speaker(t);
-                ImGui::TextUnformatted(who.empty() ? "?" : who.c_str());
-                ImGui::TableNextColumn();
-                const bool unsure = t.confidence < kUnsureTranscript;
-                if (unsure)
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-                ImGui::TextWrapped("%s", t.text.c_str());
-                if (unsure) {
-                    ImGui::PopStyleColor();
-                    if (ImGui::IsItemHovered())
-                        ImGui::SetTooltip("Whisper was not sure of this (%.0f %%)",
-                                          100.0 * static_cast<double>(t.confidence));
-                }
-            }
-            ImGui::EndTable();
-        }
+    const TranscriberStatus st = transcriber_->status();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Transcript");
+    ImGui::SameLine(0.0f, 2.0f * style.ItemSpacing.x);
+    bool on = st.enabled;
+    if (ImGui::Checkbox("Transcribe", &on))
+        transcriber_->set_enabled(on);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Speech to text of the DMR and P25 voice heard, an over at a time once it ends:\n"
+                          "%s, on this computer.  Off: what is said is let go.",
+                          st.model.c_str());
+    ImGui::SameLine();
+    switch (st.state) {
+    case TranscriberStatus::State::Loading:
+        ImGui::TextDisabled("loading %s...", st.model.c_str());
+        break;
+    case TranscriberStatus::State::Failed:
+        ImGui::PushStyleColor(ImGuiCol_Text, kAmber);
+        ImGui::TextWrapped("%s", st.error.c_str());
+        ImGui::PopStyleColor();
+        break;
+    case TranscriberStatus::State::Ready:
+        if (!listen_status_.vocoder)
+            ImGui::TextColored(kAmber, "no vocoder in this build: no voice to hear");
+        else if (st.busy || st.waiting > 0)
+            ImGui::TextColored(kGreen, "transcribing%s", st.waiting > 0 ? (" (" + std::to_string(st.waiting) + " waiting)").c_str() : "");
+        else
+            ImGui::TextDisabled("%s", st.model.c_str());
+        if (st.speed > 0.0 && ImGui::IsItemHovered())
+            ImGui::SetTooltip("%.1f times as fast as the speech, lately", st.speed);
+        break;
     }
-    ImGui::End();
+    if (st.dropped > 0) {
+        ImGui::SameLine();
+        ImGui::TextColored(kAmber, "%llu let go", static_cast<unsigned long long>(st.dropped));
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Overs that came faster than they could be transcribed");
+    }
+    // At the right end of the row, or of one of their own if there is no room.
+    const float buttons = button_width("Copy") + button_width("Clear") + button_width("Hide") + 2.0f * style.ItemSpacing.x;
+    ImGui::SameLine();
+    if (ImGui::GetContentRegionAvail().x < buttons)
+        ImGui::NewLine();
+    if (const float room = ImGui::GetContentRegionAvail().x; room > buttons)
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + room - buttons);
+    ImGui::BeginDisabled(transcripts_.empty());
+    if (ImGui::SmallButton("Copy")) {
+        std::string all;
+        for (const Transcript& t : transcripts_)
+            all += format_transcript(t) + "\n";
+        ImGui::SetClipboardText(all.c_str());
+        toast("Transcript copied");
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Clear##transcript"))
+        transcripts_.clear();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Hide"))
+        show_transcript_ = false;
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("The Transcript box in the listening panel brings it back");
+
+    if (transcripts_.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("Nothing yet.  What is said in the DMR and P25 calls heard appears here, "
+                           "each over once it ends.");
+        ImGui::PopStyleColor();
+    } else if (ImGui::BeginTable("transcripts", 3,
+                                 ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit |
+                                     ImGuiTableFlags_BordersInnerV,
+                                 ImVec2(0.0f, ImGui::GetContentRegionAvail().y))) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Time");
+        ImGui::TableSetupColumn("Who");
+        ImGui::TableSetupColumn("Said", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+        for (size_t i = transcripts_.size(); i-- > 0;) {
+            const Transcript& t = transcripts_[i];
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            const std::tm local = local_time(static_cast<std::time_t>(std::floor(t.start)));
+            char          clock[16];
+            std::strftime(clock, sizeof(clock), "%H:%M:%S", &local);
+            ImGui::TextUnformatted(clock);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%.5f MHz, %s\n%.1f s of speech%s", t.frequency / 1e6,
+                                  transcript_channel(t).c_str(), t.seconds,
+                                  t.part > 0 ? " (a long over, continued)" : "");
+            ImGui::TableNextColumn();
+            const std::string who = transcript_speaker(t);
+            ImGui::TextUnformatted(who.empty() ? "?" : who.c_str());
+            ImGui::TableNextColumn();
+            const bool unsure = t.confidence < kUnsureTranscript;
+            if (unsure)
+                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextWrapped("%s", t.text.c_str());
+            if (unsure) {
+                ImGui::PopStyleColor();
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Whisper was not sure of this (%.0f %%)",
+                                      100.0 * static_cast<double>(t.confidence));
+            }
+        }
+        ImGui::EndTable();
+    }
+    end_dock();
 #endif
 }
 
@@ -3166,8 +3822,16 @@ void App::draw_audio_plot()
     const ImVec2 p0     = ImGui::GetCursorScreenPos();
     const ImVec2 p1(p0.x + width, p0.y + height);
     ImGui::InvisibleButton("##audio plot", ImVec2(width, height));
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("The audio as played, after the volume control and any boost.\n+/-1 is full scale.");
+    if (ImGui::IsItemHovered()) {
+        std::string device = "nothing yet";
+#if SPECTRO_HAVE_AUDIO
+        if (audio_)
+            device = audio_->description();
+#endif
+        ImGui::SetTooltip("The audio as played, after the volume control and any boost.\n+/-1 is full scale.\n"
+                          "Playing on %s",
+                          device.c_str());
+    }
 
     // Read what the plot needs: per pixel column, the lowest and highest value.
     const int columns = std::max(1, static_cast<int>(width));
@@ -3242,55 +3906,57 @@ void App::draw_audio_plot()
     draw->AddText(at, IM_COL32(170, 180, 195, 255), label);
 }
 
+// Messages over the plot: problems at its top, passing news at its bottom.
+// With the interface hidden, a line along the top also says how the stream is
+// doing (the toolbar says it otherwise), and how to bring the interface back.
 void App::draw_status()
 {
     const ImGuiIO&         io     = ImGui::GetIO();
-    IqSource&              source = pipeline_.source();
     const AcquisitionStats acq    = pipeline_.acquisition().stats();
     const float            scale  = imgui_->ui_scale();
     const float            margin = 12.0f * scale;
+    const ImVec2           lo(plot_area_.x0 * io.DisplaySize.x, plot_area_.y0 * io.DisplaySize.y);
+    const ImVec2           hi(plot_area_.x1 * io.DisplaySize.x, plot_area_.y1 * io.DisplaySize.y);
+    const float            centre = 0.5f * (lo.x + hi.x);
 
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
                                    ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoInputs;
 
-    // Top right: what we are looking at.
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - margin, margin), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
-    ImGui::SetNextWindowBgAlpha(0.55f);
-    if (ImGui::Begin("##status", nullptr, flags)) {
-        ImGui::Text("%s   %s", format_frequency(source.frequency()).c_str(),
-                    format_si(source.sample_rate(), "S/s").c_str());
-        if (have_row_) {
-            const auto   peak_it  = std::max_element(latest_row_.begin(), latest_row_.end());
-            const int    peak_col = static_cast<int>(peak_it - latest_row_.begin());
-            const double peak_hz  = source.frequency() + SpectrumEngine::column_frequency(
-                                                             peak_col, columns_, fft_size_, source.sample_rate());
-            ImGui::Text("Peak %.4f MHz  %.1f dBFS", peak_hz / 1e6, static_cast<double>(*peak_it));
-        } else {
-            ImGui::TextUnformatted("Waiting for samples...");
+    // Along the top, over the background: the way back at the left, and how
+    // the stream is doing at the right - what fits of it.
+    if (!view_.show_panel) {
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+        ImGui::SetNextWindowSize(ImVec2(io.DisplaySize.x, status_line_height()));
+        ImGui::SetNextWindowBgAlpha(0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(kToolbarPadX * scale, kStatusPadY * scale));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        ImGui::Begin("##status", nullptr, kDockFlags | ImGuiWindowFlags_NoNav);
+        ImGui::PopStyleVar(3);
+        static const char* const kWayBack = "H: controls   F1: help";
+        const float              gap      = 2.0f * ImGui::GetStyle().ItemSpacing.x;
+        const ImVec2             start    = ImGui::GetCursorScreenPos();
+        const float              right    = start.x + ImGui::GetContentRegionAvail().x;
+        std::vector<StatusItem>  items    = status_items(true);
+        items.insert(items.begin(), StatusItem{kWayBack, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), 7});
+        std::vector<StatusItem> shown = fit_items(std::move(items), right - start.x, gap);
+        if (!shown.empty() && shown.front().text == kWayBack) {
+            ImGui::TextColored(shown.front().colour, "%s", kWayBack);
+            shown.erase(shown.begin());
         }
-        const uint64_t lost = acq.lost_samples + acq.ring_dropped;
-        ImGui::Text("%.0f fps", 1.0 / static_cast<double>(frame_time_avg_));
-        ImGui::SameLine();
-        if (lost > 0)
-            ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.25f, 1.0f), "  %llu samples lost",
-                               static_cast<unsigned long long>(lost));
-        else
-            ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.55f, 1.0f), "  no samples lost");
-        if (listen_.on && scanning() && !scan_locked())
-            ImGui::TextUnformatted("Audio: scanning for signals");
-        else if (listen_.on)
-            ImGui::Text("Audio %.5f MHz%s", listen_.frequency / 1e6, scanning() ? "  (scanning)" : "");
-        if (view_.paused)
-            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "PAUSED (Space to resume)");
-        if (!view_.show_panel)
-            ImGui::TextDisabled("H: controls   F1: help");
+        if (!shown.empty()) {
+            ImGui::SetCursorScreenPos(ImVec2(right - items_width(shown, gap), start.y));
+            draw_items(shown, gap, false);
+            if (ImGui::IsItemHovered())
+                status_tooltip();
+        }
+        ImGui::End();
     }
-    ImGui::End();
 
     // Top centre: problems.
     if (acq.failed) {
-        ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, margin), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+        ImGui::SetNextWindowPos(ImVec2(centre, lo.y + margin), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
         ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.45f, 0.08f, 0.08f, 0.92f));
         if (ImGui::Begin("##error", nullptr, flags)) {
             ImGui::Text("The sample stream stopped: %s", acq.error.c_str());
@@ -3300,10 +3966,9 @@ void App::draw_status()
         ImGui::PopStyleColor();
     }
 
-    // Bottom centre: transient messages.
+    // Bottom centre: passing messages.
     if (!toast_text_.empty() && Clock::now() < toast_until_) {
-        ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y - margin * 2.0f),
-                                ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+        ImGui::SetNextWindowPos(ImVec2(centre, hi.y - margin * 2.0f), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
         ImGui::SetNextWindowBgAlpha(0.75f);
         if (ImGui::Begin("##toast", nullptr, flags))
             ImGui::TextUnformatted(toast_text_.c_str());
@@ -3348,7 +4013,7 @@ void App::draw_help()
             {"Space", "Pause"},
             {"P, F12", "Save a screenshot"},
             {"F, F11", "Full screen"},
-            {"H", "Show / hide the control panel"},
+            {"H", "Show / hide the toolbar and panels"},
 #if defined(__APPLE__)
             {"Cmd + Q", "Quit"},
 #else
@@ -3450,6 +4115,10 @@ SceneParams App::scene_params() const
     scene.relief       = view_.relief;
     scene.fog          = view_.fog;
     scene.walls        = view_.walls;
+    scene.clip[0]      = plot_area_.x0;
+    scene.clip[1]      = plot_area_.y0;
+    scene.clip[2]      = plot_area_.x1;
+    scene.clip[3]      = plot_area_.y1;
     return scene;
 }
 
@@ -3541,16 +4210,21 @@ void App::frame()
     imgui_->begin_frame();
     handle_input();
     update_listening();
-    panel_fraction_ = 0.0f;
-    if (view_.show_panel) {
-        draw_panel();  // sets panel_fraction_ while docked at the left edge
-        draw_listen_window();
-        draw_transcript_window();
+    draw_interface();
+    update_plot_area(dt);
+    if (camera_untouched_) {
+        const ViewMargins margins = view_margins(preset_);
+        const auto        moved   = [](float a, float b) { return std::fabs(a - b) > 1e-4f; };
+        if (std::fabs(plot_aspect() - framed_aspect_) > 1e-3f || view_.plot_height != framed_height_ ||
+            view_.plot_depth != framed_depth_ || moved(margins.left, framed_margins_.left) ||
+            moved(margins.top, framed_margins_.top) || moved(margins.right, framed_margins_.right) ||
+            moved(margins.bottom, framed_margins_.bottom) || moved(margins.title, framed_margins_.title))
+            apply_view(preset_);
     }
-    lens_shift_ += (panel_fraction_ - lens_shift_) * (1.0f - std::exp(-dt * 10.0f));
-    if (camera_untouched_ && (std::fabs(plot_aspect() - framed_aspect_) > 1e-3f ||
-                              view_.plot_height != framed_height_ || view_.plot_depth != framed_depth_))
-        apply_view(preset_);
+    // What is drawn over the plot (labels, the cursor readout) keeps to it.
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    ImGui::GetBackgroundDrawList()->PushClipRect(ImVec2(plot_area_.x0 * display.x, plot_area_.y0 * display.y),
+                                                 ImVec2(plot_area_.x1 * display.x, plot_area_.y1 * display.y));
     draw_status();
     draw_help();
     update_cursor_readout();
@@ -3570,6 +4244,7 @@ void App::frame()
     build_lines();
     draw_axis_labels();
     draw_listen_label();
+    ImGui::GetBackgroundDrawList()->PopClipRect();
     ImGui::Render();
     ++frames_drawn_;
 

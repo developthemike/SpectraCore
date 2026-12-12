@@ -39,8 +39,23 @@ struct Camera {
 
 enum class ViewPreset { Perspective, Top, Front };
 
+// Room to leave around the plot in a view for its axis labels, beyond the
+// tick marks, which stick out `tick` world units from the edges labelled: a
+// fraction of the view's width (left, right) or height (top, bottom, title).
+// `bottom` is for the frequency labels under the front edge, `title` for them
+// and the axis title under its middle.
+struct ViewMargins {
+    float left = 0.0f, top = 0.0f, right = 0.0f, bottom = 0.0f, title = 0.0f;
+    float tick = 0.0f;
+};
+
 // A camera framing a plot of the given world size centred on the origin
-// (width along X, height along +Y from 0, depth along Z).
-Camera make_view(ViewPreset preset, float plot_width, float plot_height, float plot_depth, float aspect);
+// (width along X, height along +Y from 0, depth along Z): the plot fills the
+// view but for the margins.  The labels are where the axes put them in each
+// view: the time labels at the left (the front view has none), the level
+// labels at the right in the 3D view and at the left in the front view (the
+// top view has none), and the frequency labels below.
+Camera make_view(ViewPreset preset, float plot_width, float plot_height, float plot_depth, float aspect,
+                 const ViewMargins& margins);
 
 }  // namespace spectro

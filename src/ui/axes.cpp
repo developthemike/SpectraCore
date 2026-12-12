@@ -96,7 +96,7 @@ void build_axes(const AxesInput& in, std::vector<LineInstance>& lines, std::vect
 
     const float thin   = 1.0f * in.pixel_ratio;
     const float medium = 1.25f * in.pixel_ratio;
-    const float tick   = 0.022f * w;
+    const float tick   = kTickLength * w;
 
     // How directly each axis faces the viewer decides whether its labels make sense.
     const bool show_level_axis = !top_down;                                          // not looking straight down

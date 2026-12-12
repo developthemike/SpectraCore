@@ -46,6 +46,9 @@ struct AxesInput {
 
 enum AxisId : int { kAxisFrequency = 0, kAxisLevel = 1, kAxisTime = 2 };
 
+// How far the tick marks stick out from the plot: a fraction of its width.
+constexpr float kTickLength = 0.022f;
+
 void build_axes(const AxesInput& input, std::vector<LineInstance>& lines, std::vector<AxisLabel>& labels);
 
 // Projects a world position to user-interface coordinates.  Returns false if
