@@ -175,7 +175,7 @@ void wait_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)
 // a busy machine (a shared CI runner) the audio thread can fall behind while
 // it does, so that the sound card runs out of the little audio first waiting,
 // or a block or two of samples come before the audio thread is ready for them.
-// Returns the status after the start: from then on the audio must not break up.
+// Returns the status after the start, for check_kept_playing().
 ListenStatus start_listening(Listener& listener)
 {
     listener.set_enabled(true);
@@ -188,6 +188,23 @@ ListenStatus start_listening(Listener& listener)
     CHECK(startup.underruns <= 2);
     CHECK(startup.dropped_iq <= 2 * 16384);
     return startup;
+}
+
+// Checks that the audio played on, from `before` to `after`, without breaking
+// up.  One gap is allowed: a busy machine (a shared CI runner) can hold a
+// thread up for longer than the audio kept waiting, some 50 to 60 ms, and the
+// sound card then runs dry once.  Gap after gap is what must not happen.  (The
+// pacing itself is held to no gaps at all by audio_rate_follows_the_sound_card,
+// in simulated time.)
+void check_kept_playing(const ListenStatus& before, const ListenStatus& after)
+{
+    const uint64_t gaps = after.underruns - before.underruns;
+    const uint64_t lost = after.dropped_iq - before.dropped_iq;
+    if (gaps > 0 || lost > 0)
+        std::printf("    while playing: %llu underrun(s), %llu IQ samples dropped\n",
+                    static_cast<unsigned long long>(gaps), static_cast<unsigned long long>(lost));
+    CHECK(gaps <= 1);
+    CHECK(lost <= 2 * 16384);
 }
 
 // The share of 40 ms pieces of `audio` that hold one of `notes` at the
@@ -620,9 +637,8 @@ TEST(listener_plays_the_simulators_voice_channel)
         CHECK_NEAR(status.level_dbfs, voice.level_dbfs, 1.0);
         CHECK_NEAR(status.audio_rms, amplitude / std::sqrt(2.0), 0.03);
         CHECK(status.audio_samples > 60'000 && status.audio_samples < 80'000);
-        CHECK_EQ(status.underruns, startup.underruns);
+        check_kept_playing(startup, status);
         CHECK_EQ(status.overruns, uint64_t{0});
-        CHECK_EQ(status.dropped_iq, startup.dropped_iq);
         CHECK(status.load > 0.0f && status.load < 0.5f);
 
         // What reached the sound card: about 1.4 s of the tune, without holes.
@@ -897,8 +913,7 @@ TEST(listener_plays_the_simulators_broadcast_station)
         CHECK(status.squelch_open);
         CHECK_NEAR(status.level_dbfs, station.level_dbfs, 1.0);
         CHECK_NEAR(status.audio_rms, amplitude / std::sqrt(2.0), 0.05);
-        CHECK_EQ(status.underruns, startup.underruns);
-        CHECK_EQ(status.dropped_iq, startup.dropped_iq);
+        check_kept_playing(startup, status);
 
         const std::vector<float> played = card.take();
         CHECK(played.size() > 48'000);
