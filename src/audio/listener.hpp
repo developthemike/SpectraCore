@@ -183,6 +183,11 @@ private:
     AudioFifo  fifo_;
     AudioScope scope_;
 
+    // The audio thread's, but made with the listener, before the spectrum
+    // engine starts: its FFT plan needs FFTW's planner, which the engine then
+    // holds for up to a couple of seconds while it measures plans of its own.
+    SignalClassifier classifier_;
+
     mutable std::mutex    params_mutex_;
     Params                params_;
     std::atomic<uint64_t> generation_{0};

@@ -47,7 +47,8 @@ Listener::Listener(IqSource& source, Acquisition& acquisition)
       sample_rate_(source.sample_rate()),
       available_(FmDemodulator::supports(source.sample_rate(), kAudioRate, FmMode::Narrow)),
       ring_(available_ ? tap_capacity(source.sample_rate()) : 1024),
-      fifo_(static_cast<size_t>(kAudioRate))  // one second
+      fifo_(static_cast<size_t>(kAudioRate)),  // one second
+      classifier_(kAudioRate)
 {
 }
 
@@ -272,7 +273,7 @@ void Listener::run()
     set_current_thread_name("spectro-audio");
 
     FmDemodulator      demod(sample_rate_, kAudioRate);
-    SignalClassifier   classifier(kAudioRate);
+    SignalClassifier&  classifier = classifier_;
     FmDemodulator::Analysis analysis;
     uint64_t           published_windows = 0;
     SignalKind         published_kind    = SignalKind::Analysing;
