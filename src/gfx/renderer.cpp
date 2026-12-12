@@ -818,9 +818,19 @@ void Renderer::end_frame(const SceneParams& scene, const LineInstance* lines, in
     pass.pClearValues      = clear_values;
     vkCmdBeginRenderPass(cmd, &pass, VK_SUBPASS_CONTENTS_INLINE);
 
+    // The scene covers the window, but only shows where the interface leaves
+    // it free.  (The overlay sets a scissor of its own.)
     const VkViewport viewport{0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height),
                               0.0f, 1.0f};
-    const VkRect2D   scissor{{0, 0}, extent};
+    const auto edge = [](float fraction, uint32_t size) {
+        return static_cast<uint32_t>(std::lround(std::clamp(fraction, 0.0f, 1.0f) * static_cast<float>(size)));
+    };
+    const uint32_t clip_x0 = std::min(edge(scene.clip[0], extent.width), extent.width - 1);
+    const uint32_t clip_y0 = std::min(edge(scene.clip[1], extent.height), extent.height - 1);
+    const uint32_t clip_x1 = std::clamp(edge(scene.clip[2], extent.width), clip_x0 + 1, extent.width);
+    const uint32_t clip_y1 = std::clamp(edge(scene.clip[3], extent.height), clip_y0 + 1, extent.height);
+    const VkRect2D scissor{{static_cast<int32_t>(clip_x0), static_cast<int32_t>(clip_y0)},
+                           {clip_x1 - clip_x0, clip_y1 - clip_y0}};
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1, &frame.descriptors, 0,

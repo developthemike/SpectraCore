@@ -50,6 +50,10 @@ struct SceneParams {
     float fog          = 0.5f;     // how strongly old rows fade into the background
     bool  walls        = true;
     float background[3] = {0.02f, 0.025f, 0.035f};
+
+    // The part of the window the scene is drawn in, as fractions of its width
+    // and height (left, top, right, bottom): what the interface leaves free.
+    float clip[4] = {0.0f, 0.0f, 1.0f, 1.0f};
 };
 
 class Renderer {

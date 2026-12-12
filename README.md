@@ -14,7 +14,8 @@ hear it.
 three valleys running back in time are the spectral nulls of an 802.11b signal.*
 
 The same data can be shown from any angle. Below: the built-in signal simulator
-in the 3D view with the control panel, as a 2D waterfall, and as a spectrum.
+in the 3D view, as a 2D waterfall, and as a spectrum, with the toolbar and the
+settings panel.
 
 | 3D view | Top view: 2D waterfall | Front view: spectrum |
 | --- | --- | --- |
@@ -354,21 +355,22 @@ bladeRF:
 
 ### Listening to FM
 
-`L` turns the sound on and off. It starts by scanning for signals (see below);
-hold Ctrl and click a signal in the plot to hear that one instead. A box marks
-the channel being played. It is as wide as the channel
-filter, as deep as the history and as tall as the level scale. It is bright
-while there is something to hear and dim while the squelch mutes it. A small
-window next to the plot sets the frequency, the channel width, the volume (and
-a boost beyond it) and the squelch. It also plots the audio as played - after
-the volume control and any boost - as a time series: the waveform over 20 or
-100 ms, or how loud it has been over the last 1 or 5 s.
+`L` (or Listen in the toolbar) turns the sound on and off. It starts by
+scanning for signals (see below); hold Ctrl and click a signal in the plot to
+hear that one instead. A box marks the channel being played. It is as wide as
+the channel filter, as deep as the history and as tall as the level scale. It
+is bright while there is something to hear and dim while the squelch mutes it.
+The listening panel, at the right of the plot while the sound is on, sets the
+frequency, the channel width, the volume (and a boost beyond it) and the
+squelch. It also plots the audio as played - after the volume control and any
+boost - as a time series: the waveform over 20 or 100 ms, or how loud it has
+been over the last 1 or 5 s.
 
 - **A click finds the carrier.** One column of the display often spans more
   than a channel (10 kHz at 20 MS/s), and a hand is not much more precise. So
   after a click the receiver looks for the strongest signal near that spot and
   centres the channel on it. Ctrl + drag places the channel exactly where the
-  cursor is; a frequency typed into the window is taken as it is.
+  cursor is; a frequency typed into the panel is taken as it is.
 - **The channel stays put when you retune.** It is an absolute frequency. If it
   leaves the received band, it goes quiet until you tune back.
 - **The channel width chooses the kind of FM.**
@@ -382,8 +384,8 @@ the volume control and any boost - as a time series: the waveform over 20 or
     full scale. The audio is mono (left + right) up to 15 kHz. The stereo pilot
     and subcarrier are filtered out; stereo and RDS are not decoded.
     De-emphasis is 75 µs as in the Americas and South Korea, or 50 µs as
-    everywhere else: choose it in the window or with `--deemphasis`.
-- **Squelch**: the window shows the power in the channel, in dBFS like the
+    everywhere else: choose it in the panel or with `--deemphasis`.
+- **Squelch**: the panel shows the power in the channel, in dBFS like the
   plot. Set the threshold a few dB above the level of the empty channel; "off"
   plays the noise too.
 - **Boost**: quiet voice, analog or decoded, can be amplified beyond full
@@ -407,7 +409,7 @@ the volume control and any boost - as a time series: the waveform over 20 or
 
 #### What kind of signal
 
-Under the channel's level, the listening window says what the channel
+Under the channel's level, the listening panel says what the channel
 carries, judged half a second at a time from what the demodulator sees:
 
 - **Analog voice or audio**, with its sub-audible (CTCSS) tone if there is
@@ -421,10 +423,10 @@ carries, judged half a second at a time from what the demodulator sees:
   recognised by its tones.
 - **The system**, where its sync pattern is found in the symbols: **DMR**,
   **P25 Phase 1**, **P25 Phase 2** (shown as DQPSK at 6000 Bd, as it is sent
-  by base stations) and **POCSAG** paging. Otherwise the window names the
+  by base stations) and **POCSAG** paging. Otherwise the panel names the
   systems that typically use that modulation, e.g. "DMR, P25 Phase 1, NXDN or
   System Fusion" for 4FSK at 4800 Bd.
-- It needs an SNR of about 8 dB in the channel; the window shows the SNR.
+- It needs an SNR of about 8 dB in the channel; the panel shows the SNR.
   Each new verdict is also logged in the terminal, and the box label carries
   a short name ("DMR", "voice", "stereo").
 - The built-in simulator has a DMR repeater 0.24 × the sample rate below
@@ -433,7 +435,7 @@ carries, judged half a second at a time from what the demodulator sees:
 
 #### DMR
 
-A narrowband channel that carries DMR is decoded, and the listening window
+A narrowband channel that carries DMR is decoded, and the listening panel
 gets a DMR section:
 
 - **Repeater** (a base station sending both time slots continuously) or
@@ -447,7 +449,7 @@ gets a DMR section:
 - **Voice**: the first clear call to speak is played, until it ends; while
   DMR is on the channel, its speech, or silence, takes the place of the FM
   audio, which would only be a buzz. Without the vocoder (see
-  [Digital voice](#digital-voice)) the window says so and the channel stays silent.
+  [Digital voice](#digital-voice)) the panel says so and the channel stays silent.
 - **DMR only** (a check box under the squelch, or `--dmr-only`): nothing but
   DMR voice is played, so a channel stays quiet until a DMR call comes along.
   The level line then reads "silent: not DMR" on anything else.
@@ -455,11 +457,11 @@ gets a DMR section:
   DMR voice. A signal that is not DMR is left after about a second, and
   wideband ones are passed by altogether. A DMR channel without a call (an
   idle repeater) is kept for the **hold** time (5 s; the "Hold" slider that
-  appears under the check box while scanning, or `--dmr-hold`), and so is
+  appears in the Scanning section while scanning, or `--dmr-hold`), and so is
   one whose call has just ended, in case the next over follows. An encrypted
-  call does not keep it, as there is nothing to hear. The scan window counts
-  down to the next move.
-- **Voice heard on**: with DMR only (or P25 only) ticked, the window lists the
+  call does not keep it, as there is nothing to hear. The Scanning section
+  counts down to the next move.
+- **Voice heard on**: with DMR only (or P25 only) ticked, the panel lists the
   channels DMR (and P25) voice has been heard on since the program started - while scanning or
   listening, encrypted calls included (in orange) - by frequency, with the
   number of calls, when the last one was heard and its talkgroup; hover over
@@ -483,7 +485,7 @@ gets a DMR section:
 #### P25
 
 A narrowband channel that carries P25 Phase 1 (C4FM) is decoded too, and the
-listening window gets a P25 section:
+listening panel gets a P25 section:
 
 - **The network access code** (NAC), and whether the channel is a trunked
   system's **control channel**. A control channel's messages are decoded
@@ -587,7 +589,7 @@ quiet, looks again:
   received: where possible so that the whole list fits in the band, and
   trying the rest needs no more retuning (an RTL-SDR at 2.4 MS/s holds a
   list that spans up to about 2 MHz).
-- The listening window shows the channel being tried ("Trying 153.43750 MHz
+- The listening panel shows the channel being tried ("Trying 153.43750 MHz
   (2 of 4)"), or that a control channel was heard, and below it what is
   being followed. Skip (`N`) tries the next channel at once. Turning
   scanning off (`S`) stays on the control channel and goes on following its
@@ -610,14 +612,14 @@ the DMR and P25 calls it plays:
   another radio takes over, or when nothing has been said for 0.6 s. An over
   longer than 28 s is written out in parts. What is not played (encrypted
   calls, or what DMR only and P25 only leave out) is not written out either.
-- **The Transcript window**, beside the listening window, lists them, the
-  latest at the top: the time, who spoke (talkgroup and radio, as the call's
-  signalling named them) and what was said. Hover over the time for the
-  frequency, system, slot and length. Text Whisper was unsure of (under 50 %
+- **The Transcript panel**, under the plot, lists them, the latest at the
+  top: the time, who spoke (talkgroup and radio, as the call's signalling
+  named them) and what was said. Hover over the time for the frequency,
+  system, slot and length. Text Whisper was unsure of (under 50 %
   confidence) is dimmed. "Copy" copies the whole list, "Clear" empties it,
-  and unticking "Transcribe" stops writing out until it is ticked again. The
-  Transcript box next to Follow calls brings the window back once it has
-  been closed.
+  and unticking "Transcribe" stops writing out until it is ticked again.
+  "Hide" puts the panel away; the Transcript box next to Follow calls brings
+  it back.
 - Each transcript is also **logged** in the terminal, and with
   `--transcript-file PATH` appended to that file, a line each:
   `2026-11-17 21:19:19  154.16250 MHz  P25 Phase 2 slot 1  TG 200 from 3001  (4.2 s): Engine 5, on scene.`
@@ -625,7 +627,7 @@ the DMR and P25 calls it plays:
   a thread of its own, using half the CPU's cores (up to 8), so the radio and
   the sound are not held up; an over is usually written out a second or two
   after it ends. Overs that come faster than they can be written out wait
-  their turn; with more than 16 waiting, the oldest are dropped (the window
+  their turn; with more than 16 waiting, the oldest are dropped (the panel
   counts them).
 - **Expect mistakes.** Whisper hears vocoded radio speech well when the
   signal is clean: a recording of speech passed through the AMBE+2 vocoder
@@ -639,14 +641,14 @@ the DMR and P25 calls it plays:
 
 #### Scanning
 
-With scanning on (`S`, or the check box in the listening window), the
-scanner looks for signals itself:
+With scanning on (`S`, Scan in the toolbar, or the check box in the listening
+panel), the scanner looks for signals itself:
 
 - **What counts as a signal**: a stretch of the spectrum standing clear of the
   noise floor whose peak reaches the threshold, for at least 60 ms. The
   threshold is a level on the plot's scale, drawn as an amber plane through
   the plot; whatever pokes through it is a candidate, marked in amber along
-  the front edge. It starts 15 dB above the noise floor; set it in the window
+  the front edge. It starts 15 dB above the noise floor; set it in the panel
   or with `--scan-threshold`. Wideband stations spread their power over many
   columns and peak lower than a narrowband signal of the same power, so lower
   the threshold to catch weaker ones.
@@ -657,7 +659,7 @@ scanner looks for signals itself:
   signals too close to the band edge for their channel to fit.
 - **Staying and moving on**: the scanner stays while the signal stays above
   the threshold. When it drops below, the sound is muted and the scanner
-  waits for the hang time (2 s; set it in the window or with `--scan-hang`) in
+  waits for the hang time (2 s; set it in the panel or with `--scan-hang`) in
   case it comes back, as conversations pause between overs. Then it goes on
   to the next signal up in frequency, wrapping around at the top of the band.
   A DMR or P25 call keeps it until the call ends, even through a fade; with
@@ -677,6 +679,17 @@ scanner looks for signals itself:
   is logged in the terminal.
 
 ### Controls
+
+A toolbar along the top holds what is used all the time: the Settings switch,
+the centre frequency and gain, the view, Pause, Listen, Scan, Skip and Help,
+and at its right end the strongest signal, the sample rate, the frame rate and
+any lost samples. The settings panel at the left holds the radio's details,
+the spectrum settings, the level scale and the display options; the listening
+panel goes at the right while the sound is on, and the transcript under the
+plot. The plot takes the rest of the window, with room for its labels. Drag a
+panel's inner edge to resize it (double-click the edge for the default size);
+`H` hides the toolbar and all the panels, leaving a line along the top that
+says how the stream is doing.
 
 | Input | Action |
 | --- | --- |
@@ -701,7 +714,7 @@ scanner looks for signals itself:
 | Space | Pause the display (the radio keeps streaming) |
 | `P`, `F12` | Save a screenshot (PNG, in the current directory) |
 | `F`, `F11` | Full screen |
-| `H` | Show / hide the control panel |
+| `H` | Show / hide the toolbar and panels |
 | `F1` | Help |
 | Ctrl + `Q` *(Cmd + `Q` on macOS)* | Quit |
 
@@ -712,7 +725,7 @@ the cursor.
 
 - **Levels are in dBFS**: 0 dBFS is a full-scale sine wave at the converter.
   They are not calibrated to dBm; changing the gain moves everything.
-- The **noise floor depends on the resolution bandwidth** (shown in the panel):
+- The **noise floor depends on the resolution bandwidth** (shown in the settings panel):
   doubling the FFT size lowers it by 3 dB while carriers stay put.
 - With more FFT bins than display columns, each column shows the strongest bin
   it covers, so a narrow carrier never disappears between columns.
@@ -801,7 +814,7 @@ runs when `SPECTRO_WHISPER_MODEL` names a model
   re-maps the entire history instantly. Rows arrive in small bursts, so the
   display follows a continuous scroll position and shifts the surface by
   fractions of a row to keep the motion smooth.
-- **Interface** (`src/ui/`, `src/app/`). Dear ImGui for the panel; axis labels
+- **Interface** (`src/ui/`, `src/app/`). Dear ImGui for the toolbar and panels; axis labels
   are placed by projecting their 3D anchor points to the screen. The cursor
   readout marches the view ray across a CPU copy of the height field.
 
@@ -885,7 +898,7 @@ Ubuntu 26.04, Mesa 26:
   the frames of windows that are not visible. The radio keeps streaming and the
   display catches up when the window is shown again; `--no-vsync` or `--x11`
   usually avoid it. (Pressing Ctrl-C twice in the terminal always quits.)
-- **Nothing to hear** — the listening window says whether the channel is
+- **Nothing to hear** — the listening panel says whether the channel is
   outside the received band or muted by the squelch, and shows its level. An
   FM signal less than about 10 dB above the noise in its channel sounds mostly
   like noise: compare the level with that of an empty channel nearby.
