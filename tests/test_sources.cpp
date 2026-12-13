@@ -205,7 +205,23 @@ TEST(sim_source_scene_follows_tuning)
     CHECK(next_data_row(row));
     CHECK_NEAR(level_at(row, carriers[0].offset_hz - step), carriers[0].level_dbfs + 10.0, 0.7);
 
-    const AcquisitionStats stats = pipeline.acquisition().stats();
+    // The rate is measured over half-second windows, and by now it may have
+    // been measured over just one.  If the receive thread was held up at the
+    // end of that window, by as little as 30 ms on a busy machine (a shared CI
+    // runner), the reading is low until the simulator's catching up arrives in
+    // the next window.  A rate that is wrong stays wrong, so the test waits
+    // a few windows for it to come right.
+    using Clock            = std::chrono::steady_clock;
+    const auto       start = Clock::now();
+    AcquisitionStats stats = pipeline.acquisition().stats();
+    const double     first = stats.measured_rate;
+    while (std::fabs(stats.measured_rate - fs) > 0.05 * fs && Clock::now() - start < std::chrono::seconds(5)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        stats = pipeline.acquisition().stats();
+    }
+    if (stats.measured_rate != first)
+        std::printf("    measured rate %.3f MS/s at first, %.3f MS/s %.1f s later\n", first / 1e6,
+                    stats.measured_rate / 1e6, std::chrono::duration<double>(Clock::now() - start).count());
     CHECK_EQ(stats.lost_samples, uint64_t{0});
     CHECK_EQ(stats.ring_dropped, uint64_t{0});
     CHECK(!stats.failed);
