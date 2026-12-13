@@ -16,6 +16,7 @@
 #include "util/thread_util.hpp"
 
 #if SPECTRO_HAVE_WHISPER
+#include <ggml-backend.h>
 #include <whisper.h>
 #endif
 
@@ -57,6 +58,27 @@ void whisper_log(ggml_log_level level, const char* text, void*)
 bool whisper_abort(void* data)
 {
     return static_cast<std::atomic<bool>*>(data)->load(std::memory_order_relaxed);
+}
+
+// What whisper.cpp runs the model on, found as its whisper_backend_init_gpu()
+// finds it: with use_gpu, the gpu_device'th GPU ggml has (integrated ones
+// count), else the CPU.  Should that GPU then fail to start, whisper.cpp
+// falls back to the CPU and logs an error, which whisper_log passes on.
+std::string whisper_device(const whisper_context_params& params, int threads)
+{
+    if (params.use_gpu) {
+        int gpus = 0;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t                dev  = ggml_backend_dev_get(i);
+            const enum ggml_backend_dev_type  type = ggml_backend_dev_type(dev);
+            if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU)
+                continue;
+            if (gpus++ == params.gpu_device)
+                return std::string("GPU (") + ggml_backend_dev_description(dev) + ", " +
+                       ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) + ")";
+        }
+    }
+    return "CPU (" + std::to_string(threads) + " threads)";
 }
 #endif
 
@@ -311,6 +333,10 @@ void Transcriber::run()
     whisper_context_params params = whisper_context_default_params();
     engine_->context              = whisper_init_from_file_with_params(settings_.model.c_str(), params);
     whisper_context* const ctx    = engine_->context;
+    const int threads = settings_.threads > 0
+                            ? settings_.threads
+                            : std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 1, 8);
+    const std::string device = ctx ? whisper_device(params, threads) : std::string();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!ctx) {
@@ -321,18 +347,16 @@ void Transcriber::run()
             LOG_ERROR("Speech to text: %s", status_.error.c_str());
             return;
         }
-        status_.state = TranscriberStatus::State::Ready;
+        status_.state  = TranscriberStatus::State::Ready;
+        status_.device = device;
     }
     const bool  multilingual = whisper_is_multilingual(ctx) != 0;
     const char* language     = multilingual ? settings_.language.c_str() : "en";
     if (!multilingual && settings_.language != "en")
         LOG_WARN("Speech to text: %s knows only English; use a model without .en for %s", status_.model.c_str(),
                  settings_.language.c_str());
-    const int threads = settings_.threads > 0
-                            ? settings_.threads
-                            : std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 1, 8);
-    LOG_INFO("Speech to text: %s loaded (%s, %d threads)", status_.model.c_str(),
-             multilingual ? language : "English", threads);
+    LOG_INFO("Speech to text: %s loaded (%s) on the %s", status_.model.c_str(), multilingual ? language : "English",
+             device.c_str());
     const whisper_token end_of_text = whisper_token_eot(ctx);
 
     for (;;) {

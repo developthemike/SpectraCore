@@ -332,6 +332,7 @@ TEST(transcriber_without_a_model)
     const TranscriberStatus s = transcriber.status();
     CHECK(s.state == TranscriberStatus::State::Failed);
     CHECK(s.model == "ggml-nothing.bin");
+    CHECK(s.device.empty());  // nothing runs anywhere
     if (Transcriber::available())
         CHECK(s.error.find("could not load") != std::string::npos);
     else
@@ -425,6 +426,8 @@ TEST(transcribing_speech)
     const TranscriberStatus       s     = transcriber.status();
     const std::vector<Transcript> texts = transcriber.since(0);
     CHECK(s.state == TranscriberStatus::State::Ready);
+    CHECK(s.device.rfind("GPU (", 0) == 0 || s.device.rfind("CPU (", 0) == 0);
+    std::printf("    on the %s\n", s.device.c_str());
     CHECK_EQ(s.silent, uint64_t{1});
     CHECK_EQ(texts.size(), size_t{AmbeEncoder::available() ? 2u : 1u});
     for (const Transcript& t : texts) {
