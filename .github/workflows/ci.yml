@@ -21,11 +21,15 @@ jobs:
             cc: gcc
             cxx: g++
             extra_flags: ""
+            extra_packages: ""
             check_headless_build: true
           - compiler: clang
             cc: clang
             cxx: clang++
-            extra_flags: "-DSPECTRO_WITH_MBELIB=ON -DSPECTRO_WITH_WHISPER=ON"
+            # Whisper on the GPU through Vulkan: the runner has no GPU, so it
+            # runs on the CPU, but ggml's Vulkan back end is built and started.
+            extra_flags: "-DSPECTRO_WITH_MBELIB=ON -DSPECTRO_WITH_WHISPER=ON -DSPECTRO_WHISPER_VULKAN=ON"
+            extra_packages: "glslc spirv-headers"
             check_headless_build: false
 
     steps:
@@ -37,7 +41,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build pkg-config clang \
             libbladerf-dev librtlsdr-dev libfftw3-dev zlib1g-dev \
-            libvulkan-dev libglfw3-dev glslang-tools
+            libvulkan-dev libglfw3-dev glslang-tools \
+            ${{ matrix.extra_packages }}
 
       - name: Configure and build
         env:
