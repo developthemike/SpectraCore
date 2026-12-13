@@ -227,8 +227,8 @@ cmake -S . -B build -G Ninja -DSPECTRO_WITH_MBELIB=ON
 
 which downloads [mbelib-neo](https://github.com/arancormonk/mbelib-neo) 2.6.11
 (pinned and checked against its SHA-256 hash, like the other downloads) and
-compiles its AMBE+2 and IMBE decoders in; mbelib-neo in turn fetches the
-revision of PFFFT it pins. Before you do:
+compiles its AMBE+2 and IMBE decoders in, with the revision of PFFFT it
+pins, which comes in its source release. Before you do:
 
 - **Patents.** Whether you may use these decoders depends on where you live
   and what for; check before you build them in.
@@ -1078,7 +1078,7 @@ time only) and zlib. The colour maps Turbo (Apache-2.0,
 Google) and Inferno, Magma, Plasma and Viridis (CC0) are taken from matplotlib.
 
 Optional, with `SPECTRO_WITH_MBELIB=ON`: mbelib-neo (GPL-2.0-or-later; the parts
-from the original mbelib ISC) and PFFFT (BSD-like), which it fetches.
+from the original mbelib ISC) and PFFFT (BSD-like), which comes with it.
 With `SPECTRO_WITH_WHISPER=ON`: whisper.cpp and ggml (MIT). The Whisper
 models it reads (MIT, OpenAI) are downloaded separately.
 With `SPECTRO_WHISPER_CUDA=ON` too: NVIDIA's CUDA runtime, linked in, and its
