@@ -202,6 +202,7 @@ CMake options:
 | `SPECTRO_WITH_MBELIB` | `OFF` | `ON` decodes DMR and P25 voice with mbelib-neo; read [Digital voice](#digital-voice) first |
 | `SPECTRO_WITH_WHISPER` | `OFF` | `ON` can write out the DMR and P25 voice as text with whisper.cpp; see [Speech to text](#speech-to-text) |
 | `SPECTRO_WHISPER_CUDA` | `OFF` | `ON` runs Whisper on an NVIDIA GPU (Linux and Windows; needs the CUDA Toolkit); see [On an NVIDIA GPU](#on-an-nvidia-gpu) |
+| `SPECTRO_WHISPER_VULKAN` | `OFF` | `ON` runs Whisper on any GPU with a Vulkan driver (Linux and Windows; needs glslc and the SPIR-V headers); see [On a GPU through Vulkan](#on-a-gpu-through-vulkan) |
 | `SPECTRO_BUILD_TESTS` | `ON` | Build the unit tests (`ctest --test-dir build`) |
 | `SPECTRO_NATIVE_ARCH` | `ON` | Compile for this machine's CPU (`-march=native`; with MSVC, `/arch:AVX2` if the CPU has AVX2) |
 | `SPECTRO_FETCH_MISSING` | `ON` | Allow downloading the dependencies listed above |
@@ -245,7 +246,7 @@ instead of playing voice.
 
 The voice of DMR and P25 calls can be written out as text by OpenAI's
 [Whisper](https://github.com/openai/whisper) speech recogniser, run on the
-CPU by [whisper.cpp](https://github.com/ggml-org/whisper.cpp). It all
+CPU or a GPU by [whisper.cpp](https://github.com/ggml-org/whisper.cpp). It all
 happens on the computer: no audio is sent anywhere. Build with
 
 ```sh
@@ -254,8 +255,8 @@ cmake -S . -B build -G Ninja -DSPECTRO_WITH_MBELIB=ON -DSPECTRO_WITH_WHISPER=ON
 
 which downloads whisper.cpp 1.9.5 (pinned and checked against its SHA-256
 hash, like the other downloads) and compiles it in (CPU on Linux and Windows,
-or an NVIDIA GPU: see [below](#on-an-nvidia-gpu); Accelerate and Metal on
-macOS, with the Metal shader library embedded). It is MIT licensed. Speech
+or a GPU through CUDA or Vulkan: see [below](#on-an-nvidia-gpu); Accelerate
+and Metal on macOS, with the Metal shader library embedded). It is MIT licensed. Speech
 to text needs the vocoders too (above): without them there is no voice to
 write out.
 
@@ -312,8 +313,8 @@ cmake -S . -B build -G Ninja -DSPECTRO_WITH_MBELIB=ON -DSPECTRO_WITH_WHISPER=ON 
   on the `PATH`. To run it on another computer, copy them next to
   `spectrogram.exe`; that computer needs an NVIDIA driver recent enough for
   the toolkit's CUDA version.
-- Whisper uses the first GPU it finds, or the CPU if there is none. The log
-  says which once the model is loaded
+- Whisper uses the first discrete GPU it finds (else an integrated one), or
+  the CPU if there is none. The log says which once the model is loaded
   (`Speech to text: ggml-large-v3-turbo-q5_0.bin loaded (en) on the GPU (NVIDIA GeForce RTX 5090, CUDA)`),
   and so does the Transcript panel when the pointer is over the model's name.
 
@@ -328,6 +329,47 @@ recorded and through the AMBE+2 vocoder), in times as fast as the speech:
 
 On the GPU even `ggml-large-v3.bin` writes out an 11-second over in under
 half a second, against about 6 s on that CPU.
+
+#### On a GPU through Vulkan
+
+On Linux and Windows, Whisper can also run on any GPU with a Vulkan driver
+(Intel, AMD or NVIDIA, integrated or not), through whisper.cpp's Vulkan back
+end. Building it takes glslc, a GLSL compiler, and the SPIR-V headers, for
+ggml's shaders:
+
+- Ubuntu and Debian: `sudo apt install glslc spirv-headers`
+- Fedora: `sudo dnf install glslc spirv-headers-devel`
+- Arch: `sudo pacman -S shaderc spirv-headers`
+- Windows: the [Vulkan SDK](https://vulkan.lunarg.com), which has both
+
+then add `-DSPECTRO_WHISPER_VULKAN=ON`:
+
+```sh
+cmake -S . -B build -G Ninja -DSPECTRO_WITH_MBELIB=ON -DSPECTRO_WITH_WHISPER=ON -DSPECTRO_WHISPER_VULKAN=ON
+```
+
+- The build compiles a few hundred shaders more. The program needs nothing
+  more to run: only the GPU's Vulkan driver, which it draws with already.
+- Whisper uses the first discrete GPU, else an integrated one, as the
+  window does, and the CPU if there is neither. The log says which once the
+  model is loaded
+  (`Speech to text: ggml-small.en.bin loaded (English) on the GPU (Intel(R) Arc(tm) A550M Graphics (DG2), Vulkan)`),
+  and so does the Transcript panel when the pointer is over the model's name.
+  To choose another, set `GGML_VK_VISIBLE_DEVICES` to its number in Vulkan's
+  list of devices, counting from 0.
+- The first time, and after a driver update, the driver compiles the shaders
+  for the GPU as the first over is written out, which makes that one slower.
+- `SPECTRO_WHISPER_CUDA` and `SPECTRO_WHISPER_VULKAN` cannot both be on.
+
+The `transcribing_speech` test as above, on the
+[development machine](#measured-on-the-development-machine), in times as
+fast as the speech:
+
+| Model | 8 threads of an i7-12700H | Iris Xe (integrated) | Arc A550M |
+| --- | --- | --- | --- |
+| `ggml-small.en.bin` | 5.5× | 8.6× | 17× |
+| `ggml-large-v3-turbo-q5_0.bin` | 1.1× | 3.7× | 8.8× |
+| `ggml-large-v3.bin` | 0.8× | 1.6× | 3.4× |
 
 ## Running
 
@@ -664,8 +706,9 @@ the DMR and P25 calls it plays:
   `--transcript-file PATH` appended to that file, a line each:
   `2026-11-17 21:19:19  154.16250 MHz  P25 Phase 2 slot 1  TG 200 from 3001  (4.2 s): Engine 5, on scene.`
 - The model loads in the background as the program starts. Whisper runs on
-  a thread of its own, using half the CPU's cores (up to 8), or an NVIDIA GPU
-  if built for it (see [On an NVIDIA GPU](#on-an-nvidia-gpu)), so the radio and
+  a thread of its own, using half the CPU's cores (up to 8), or a GPU if
+  built for one (see [On an NVIDIA GPU](#on-an-nvidia-gpu) and
+  [On a GPU through Vulkan](#on-a-gpu-through-vulkan)), so the radio and
   the sound are not held up; an over is usually written out a second or two
   after it ends. Overs that come faster than they can be written out wait
   their turn; with more than 16 waiting, the oldest are dropped (the panel
@@ -1042,6 +1085,8 @@ With `SPECTRO_WHISPER_CUDA=ON` too: NVIDIA's CUDA runtime, linked in, and its
 cuBLAS library, loaded at run time, both under the CUDA Toolkit's licence,
 which is not open source. As the GPL's terms apply to binaries of this program
 (below), check whether you may pass such a build on before you do.
+With `SPECTRO_WHISPER_VULKAN=ON`, nothing more: the Vulkan back end is part
+of ggml, and glslc and the SPIR-V headers are used at build time only.
 
 Note that FFTW is licensed under the GPL: if you distribute binaries of this
 program, the GPL's terms apply to them.

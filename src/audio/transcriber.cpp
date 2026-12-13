@@ -60,22 +60,38 @@ bool whisper_abort(void* data)
     return static_cast<std::atomic<bool>*>(data)->load(std::memory_order_relaxed);
 }
 
-// What whisper.cpp runs the model on, found as its whisper_backend_init_gpu()
-// finds it: with use_gpu, the gpu_device'th GPU ggml has (integrated ones
-// count), else the CPU.  Should that GPU then fail to start, whisper.cpp
-// falls back to the CPU and logs an error, which whisper_log passes on.
-std::string whisper_device(const whisper_context_params& params, int threads)
+// Chooses what whisper.cpp runs the model on: the first discrete GPU ggml
+// has, else the first integrated one (as the renderer chooses), else the CPU.
+// whisper.cpp's whisper_backend_init_gpu() takes the gpu_device'th GPU,
+// integrated ones counted, and ggml's Vulkan back end lists both kinds in the
+// order the driver gives, which can put a laptop's integrated GPU first; so
+// this sets params.gpu_device, counting as whisper.cpp does.  Returns what it
+// chose.  Should that GPU then fail to start, whisper.cpp falls back to the
+// CPU and logs an error, which whisper_log passes on.
+std::string choose_whisper_device(whisper_context_params& params, int threads)
 {
     if (params.use_gpu) {
-        int gpus = 0;
+        ggml_backend_dev_t chosen       = nullptr;
+        bool               integrated   = false;
+        int                chosen_index = 0;
+        int                gpus         = 0;
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-            ggml_backend_dev_t                dev  = ggml_backend_dev_get(i);
-            const enum ggml_backend_dev_type  type = ggml_backend_dev_type(dev);
+            ggml_backend_dev_t               dev  = ggml_backend_dev_get(i);
+            const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
             if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU)
                 continue;
-            if (gpus++ == params.gpu_device)
-                return std::string("GPU (") + ggml_backend_dev_description(dev) + ", " +
-                       ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) + ")";
+            if (!chosen || (integrated && type == GGML_BACKEND_DEVICE_TYPE_GPU)) {
+                chosen       = dev;
+                integrated   = type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+                chosen_index = gpus;
+            }
+            ++gpus;
+        }
+        if (chosen) {
+            params.gpu_device = chosen_index;
+            return std::string("GPU (") + ggml_backend_dev_description(chosen) + ", " +
+                   ggml_backend_reg_name(ggml_backend_dev_backend_reg(chosen)) + (integrated ? ", integrated" : "") +
+                   ")";
         }
     }
     return "CPU (" + std::to_string(threads) + " threads)";
@@ -330,13 +346,13 @@ void Transcriber::run()
     static std::once_flag log_once;
     std::call_once(log_once, [] { whisper_log_set(whisper_log, nullptr); });
 
-    whisper_context_params params = whisper_context_default_params();
-    engine_->context              = whisper_init_from_file_with_params(settings_.model.c_str(), params);
-    whisper_context* const ctx    = engine_->context;
     const int threads = settings_.threads > 0
                             ? settings_.threads
                             : std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 1, 8);
-    const std::string device = ctx ? whisper_device(params, threads) : std::string();
+    whisper_context_params params = whisper_context_default_params();
+    const std::string      device = choose_whisper_device(params, threads);
+    engine_->context              = whisper_init_from_file_with_params(settings_.model.c_str(), params);
+    whisper_context* const ctx    = engine_->context;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!ctx) {
