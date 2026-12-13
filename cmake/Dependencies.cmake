@@ -307,14 +307,28 @@ else()
 endif()
 
 # --- whisper.cpp (optional) ------------------------------------------------------
-# Speech to text for the decoded voice, on the CPU.  MIT licensed, as are the
-# Whisper models it reads (downloaded separately: see the README).  Its CMake
-# project is built as a static library, without its examples, tests or any GPU
-# back end; only what is linked from it is built.
+# Speech to text for the decoded voice.  MIT licensed, as are the Whisper
+# models it reads (downloaded separately: see the README).  Its CMake project
+# is built as a static library, without its examples or tests; only what is
+# linked from it is built.  It runs on the CPU on Linux and Windows, or with
+# SPECTRO_WHISPER_CUDA on an NVIDIA GPU (ggml's CUDA back end, which needs the
+# CUDA Toolkit); on macOS ggml's defaults put it on the GPU through Metal.
 set(SPECTRO_HAVE_WHISPER OFF)
 if(SPECTRO_WITH_WHISPER)
     if(NOT SPECTRO_FETCH_MISSING)
         message(FATAL_ERROR "SPECTRO_WITH_WHISPER needs SPECTRO_FETCH_MISSING=ON: whisper.cpp is always fetched.")
+    endif()
+    if(SPECTRO_WHISPER_CUDA)
+        if(APPLE)
+            message(FATAL_ERROR "SPECTRO_WHISPER_CUDA is for NVIDIA GPUs on Linux and Windows: "
+                                "on macOS whisper.cpp runs on the GPU already, through Metal.")
+        endif()
+        # ggml looks for it too, but only says "CUDA Toolkit not found".
+        find_package(CUDAToolkit QUIET)
+        if(NOT CUDAToolkit_FOUND)
+            message(FATAL_ERROR "SPECTRO_WHISPER_CUDA needs NVIDIA's CUDA Toolkit, which was not found: install it "
+                                "(nvcc on the PATH), or point CUDAToolkit_ROOT at it, or turn SPECTRO_WHISPER_CUDA off.")
+        endif()
     endif()
     set(WHISPER_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
     set(WHISPER_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -326,6 +340,11 @@ if(SPECTRO_WITH_WHISPER)
     set(GGML_CCACHE            OFF CACHE BOOL "" FORCE)
     set(GGML_OPENMP            OFF CACHE BOOL "" FORCE)  # its own thread pool will do
     set(GGML_NATIVE            ${SPECTRO_NATIVE_ARCH} CACHE BOOL "" FORCE)
+    # Set either way, so that turning SPECTRO_WHISPER_CUDA off turns CUDA off.
+    # GGML_NATIVE also compiles the CUDA kernels for the build machine's GPU
+    # only; without it they are built for a range of GPU generations, which
+    # takes longer (CMAKE_CUDA_ARCHITECTURES, if set, chooses instead).
+    set(GGML_CUDA              ${SPECTRO_WHISPER_CUDA} CACHE BOOL "" FORCE)
     if(APPLE)
         # Keep the Metal shader library embedded so the binary stays self-contained.
         set(GGML_METAL_EMBED_LIBRARY ON CACHE BOOL "" FORCE)
@@ -346,8 +365,15 @@ if(SPECTRO_WITH_WHISPER)
     add_library(spectro_whisper INTERFACE)
     target_link_libraries(spectro_whisper INTERFACE whisper)
     set(SPECTRO_HAVE_WHISPER ON)
-    message(STATUS "Speech to text: whisper.cpp (fetched)")
+    if(SPECTRO_WHISPER_CUDA)
+        message(STATUS "Speech to text: whisper.cpp (fetched), on NVIDIA GPUs with CUDA ${CUDAToolkit_VERSION}")
+    else()
+        message(STATUS "Speech to text: whisper.cpp (fetched)")
+    endif()
 else()
+    if(SPECTRO_WHISPER_CUDA)
+        message(WARNING "SPECTRO_WHISPER_CUDA does nothing without SPECTRO_WITH_WHISPER=ON.")
+    endif()
     message(STATUS "Speech to text: none (SPECTRO_WITH_WHISPER=OFF)")
 endif()
 

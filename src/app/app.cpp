@@ -3485,8 +3485,13 @@ void App::draw_transcript_panel()
             ImGui::TextColored(kGreen, "transcribing%s", st.waiting > 0 ? (" (" + std::to_string(st.waiting) + " waiting)").c_str() : "");
         else
             ImGui::TextDisabled("%s", st.model.c_str());
-        if (st.speed > 0.0 && ImGui::IsItemHovered())
-            ImGui::SetTooltip("%.1f times as fast as the speech, lately", st.speed);
+        if (ImGui::IsItemHovered()) {
+            if (st.speed > 0.0)
+                ImGui::SetTooltip("Whisper on the %s: %.1f times as fast as the speech, lately", st.device.c_str(),
+                                  st.speed);
+            else
+                ImGui::SetTooltip("Whisper on the %s", st.device.c_str());
+        }
         break;
     }
     if (st.dropped > 0) {

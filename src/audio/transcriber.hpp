@@ -65,6 +65,7 @@ struct TranscriberStatus {
     enum class State { Loading, Ready, Failed };
     State       state = State::Loading;
     std::string model;          // the model's file name
+    std::string device;         // what it runs on, once loaded: "GPU (NVIDIA GeForce RTX 5090, CUDA)", "CPU (8 threads)"
     std::string error;          // why it failed
     bool        enabled = true;
     size_t      waiting = 0;    // overs in the queue

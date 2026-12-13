@@ -201,6 +201,7 @@ CMake options:
 | `SPECTRO_WITH_AUDIO` | `ON` | `OFF` builds without sound output (signals cannot be listened to) |
 | `SPECTRO_WITH_MBELIB` | `OFF` | `ON` decodes DMR and P25 voice with mbelib-neo; read [Digital voice](#digital-voice) first |
 | `SPECTRO_WITH_WHISPER` | `OFF` | `ON` can write out the DMR and P25 voice as text with whisper.cpp; see [Speech to text](#speech-to-text) |
+| `SPECTRO_WHISPER_CUDA` | `OFF` | `ON` runs Whisper on an NVIDIA GPU (Linux and Windows; needs the CUDA Toolkit); see [On an NVIDIA GPU](#on-an-nvidia-gpu) |
 | `SPECTRO_BUILD_TESTS` | `ON` | Build the unit tests (`ctest --test-dir build`) |
 | `SPECTRO_NATIVE_ARCH` | `ON` | Compile for this machine's CPU (`-march=native`; with MSVC, `/arch:AVX2` if the CPU has AVX2) |
 | `SPECTRO_FETCH_MISSING` | `ON` | Allow downloading the dependencies listed above |
@@ -252,10 +253,11 @@ cmake -S . -B build -G Ninja -DSPECTRO_WITH_MBELIB=ON -DSPECTRO_WITH_WHISPER=ON
 ```
 
 which downloads whisper.cpp 1.9.5 (pinned and checked against its SHA-256
-hash, like the other downloads) and compiles it in (CPU on Linux and Windows;
-Accelerate and Metal on macOS, with the Metal shader library embedded). It is
-MIT licensed. Speech to text needs the vocoders too (above): without them
-there is no voice to write out.
+hash, like the other downloads) and compiles it in (CPU on Linux and Windows,
+or an NVIDIA GPU: see [below](#on-an-nvidia-gpu); Accelerate and Metal on
+macOS, with the Metal shader library embedded). It is MIT licensed. Speech
+to text needs the vocoders too (above): without them there is no voice to
+write out.
 
 Whisper also needs a model: a file of a few hundred megabytes, not part of
 the build. Download one of [whisper.cpp's
@@ -288,6 +290,44 @@ received with errors, on 8 threads of an Intel i7-12700H:
 
 The `.en` models know only English. For other languages take one without
 it (such as `ggml-small.bin`) and set `--transcribe-language`.
+
+#### On an NVIDIA GPU
+
+On Linux and Windows, Whisper can run on an NVIDIA GPU instead, through
+whisper.cpp's CUDA back end. Install NVIDIA's
+[CUDA Toolkit](https://developer.nvidia.com/cuda-downloads), then add
+`-DSPECTRO_WHISPER_CUDA=ON`:
+
+```sh
+cmake -S . -B build -G Ninja -DSPECTRO_WITH_MBELIB=ON -DSPECTRO_WITH_WHISPER=ON -DSPECTRO_WHISPER_CUDA=ON
+```
+
+- With `SPECTRO_NATIVE_ARCH` on (the default), the GPU code is compiled for
+  the build machine's GPU only, so the build runs Whisper only on GPUs of
+  that generation. With it off, the code is compiled for a range of GPU
+  generations, which takes longer; or set `CMAKE_CUDA_ARCHITECTURES` to
+  choose them.
+- The program then needs the toolkit's cuBLAS library to start: on Windows
+  `cublas64_*.dll` and `cublasLt64_*.dll`, which the toolkit's installer puts
+  on the `PATH`. To run it on another computer, copy them next to
+  `spectrogram.exe`; that computer needs an NVIDIA driver recent enough for
+  the toolkit's CUDA version.
+- Whisper uses the first GPU it finds, or the CPU if there is none. The log
+  says which once the model is loaded
+  (`Speech to text: ggml-large-v3-turbo-q5_0.bin loaded (en) on the GPU (NVIDIA GeForce RTX 5090, CUDA)`),
+  and so does the Transcript panel when the pointer is over the model's name.
+
+The `transcribing_speech` test, on whisper.cpp's 11-second sample (as
+recorded and through the AMBE+2 vocoder), in times as fast as the speech:
+
+| Model | 8 threads of a Ryzen 9 9950X3D | RTX 5090 |
+| --- | --- | --- |
+| `ggml-small.en.bin` | 10× | 54× |
+| `ggml-large-v3-turbo-q5_0.bin` | 2.5× | 77× |
+| `ggml-large-v3.bin` | 1.9× | 30× |
+
+On the GPU even `ggml-large-v3.bin` writes out an 11-second over in under
+half a second, against about 6 s on that CPU.
 
 ## Running
 
@@ -624,7 +664,8 @@ the DMR and P25 calls it plays:
   `--transcript-file PATH` appended to that file, a line each:
   `2026-11-17 21:19:19  154.16250 MHz  P25 Phase 2 slot 1  TG 200 from 3001  (4.2 s): Engine 5, on scene.`
 - The model loads in the background as the program starts. Whisper runs on
-  a thread of its own, using half the CPU's cores (up to 8), so the radio and
+  a thread of its own, using half the CPU's cores (up to 8), or an NVIDIA GPU
+  if built for it (see [On an NVIDIA GPU](#on-an-nvidia-gpu)), so the radio and
   the sound are not held up; an over is usually written out a second or two
   after it ends. Overs that come faster than they can be written out wait
   their turn; with more than 16 waiting, the oldest are dropped (the panel
@@ -997,6 +1038,10 @@ Optional, with `SPECTRO_WITH_MBELIB=ON`: mbelib-neo (GPL-2.0-or-later; the parts
 from the original mbelib ISC) and PFFFT (BSD-like), which it fetches.
 With `SPECTRO_WITH_WHISPER=ON`: whisper.cpp and ggml (MIT). The Whisper
 models it reads (MIT, OpenAI) are downloaded separately.
+With `SPECTRO_WHISPER_CUDA=ON` too: NVIDIA's CUDA runtime, linked in, and its
+cuBLAS library, loaded at run time, both under the CUDA Toolkit's licence,
+which is not open source. As the GPL's terms apply to binaries of this program
+(below), check whether you may pass such a build on before you do.
 
 Note that FFTW is licensed under the GPL: if you distribute binaries of this
 program, the GPL's terms apply to them.
