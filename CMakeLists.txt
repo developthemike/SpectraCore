@@ -26,6 +26,7 @@ option(SPECTRO_WITH_AUDIO    "Play FM audio (needs the user interface; fetches m
 option(SPECTRO_WITH_MBELIB   "Decode DMR voice with mbelib-neo (fetched; GPL-2.0-or-later, patented codec: see README)" OFF)
 option(SPECTRO_WITH_WHISPER  "Transcribe the decoded voice with whisper.cpp (fetched; MIT; needs a model: see README)" OFF)
 option(SPECTRO_WHISPER_CUDA  "Run whisper.cpp on an NVIDIA GPU with CUDA (Linux and Windows; needs the CUDA Toolkit: see README)" OFF)
+option(SPECTRO_WHISPER_VULKAN "Run whisper.cpp on a GPU through Vulkan (Linux and Windows; needs glslc and the SPIR-V headers: see README)" OFF)
 option(SPECTRO_BUILD_TESTS   "Build the unit tests" ON)
 option(SPECTRO_NATIVE_ARCH   "Optimise for the CPU of the build machine (-march=native)" ON)
 option(SPECTRO_FETCH_MISSING "Download build dependencies that are not installed system-wide" ON)

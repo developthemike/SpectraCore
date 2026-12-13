@@ -312,7 +312,9 @@ endif()
 # is built as a static library, without its examples or tests; only what is
 # linked from it is built.  It runs on the CPU on Linux and Windows, or with
 # SPECTRO_WHISPER_CUDA on an NVIDIA GPU (ggml's CUDA back end, which needs the
-# CUDA Toolkit); on macOS ggml's defaults put it on the GPU through Metal.
+# CUDA Toolkit), or with SPECTRO_WHISPER_VULKAN on any GPU with a Vulkan
+# driver (ggml's Vulkan back end, which needs glslc to build its shaders); on
+# macOS ggml's defaults put it on the GPU through Metal.
 set(SPECTRO_HAVE_WHISPER OFF)
 if(SPECTRO_WITH_WHISPER)
     if(NOT SPECTRO_FETCH_MISSING)
@@ -330,6 +332,31 @@ if(SPECTRO_WITH_WHISPER)
                                 "(nvcc on the PATH), or point CUDAToolkit_ROOT at it, or turn SPECTRO_WHISPER_CUDA off.")
         endif()
     endif()
+    if(SPECTRO_WHISPER_VULKAN)
+        if(APPLE)
+            message(FATAL_ERROR "SPECTRO_WHISPER_VULKAN is for Linux and Windows: "
+                                "on macOS whisper.cpp runs on the GPU already, through Metal.")
+        endif()
+        if(SPECTRO_WHISPER_CUDA)
+            message(FATAL_ERROR "SPECTRO_WHISPER_CUDA and SPECTRO_WHISPER_VULKAN are both on: Whisper runs on one GPU, "
+                                "so turn one of them off.")
+        endif()
+        # ggml looks for them too, but only says what is missing, not where to
+        # get it.  Like ggml, look in the Vulkan SDK for the SPIR-V headers.
+        find_package(Vulkan QUIET COMPONENTS glslc)
+        find_package(SPIRV-Headers CONFIG QUIET HINTS "$ENV{VULKAN_SDK}")
+        if(NOT Vulkan_FOUND OR NOT SPIRV-Headers_FOUND)
+            if(SPECTRO_HINT_PLATFORM STREQUAL "windows")
+                set(_vulkan_hint "the Vulkan SDK from https://vulkan.lunarg.com")
+            else()
+                set(_vulkan_hint "'sudo apt install libvulkan-dev glslc spirv-headers' (Fedora: vulkan-loader-devel glslc spirv-headers-devel, Arch: vulkan-icd-loader vulkan-headers shaderc spirv-headers)")
+            endif()
+            message(FATAL_ERROR "SPECTRO_WHISPER_VULKAN needs the Vulkan headers and loader, and to build ggml's "
+                                "shaders glslc (shaderc's GLSL compiler) and the SPIR-V headers; not all of them "
+                                "were found. Install ${_vulkan_hint}, or point Vulkan_GLSLC_EXECUTABLE at glslc and "
+                                "SPIRV-Headers_DIR at the headers' CMake files, or turn SPECTRO_WHISPER_VULKAN off.")
+        endif()
+    endif()
     set(WHISPER_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
     set(WHISPER_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(WHISPER_BUILD_SERVER   OFF CACHE BOOL "" FORCE)
@@ -340,11 +367,13 @@ if(SPECTRO_WITH_WHISPER)
     set(GGML_CCACHE            OFF CACHE BOOL "" FORCE)
     set(GGML_OPENMP            OFF CACHE BOOL "" FORCE)  # its own thread pool will do
     set(GGML_NATIVE            ${SPECTRO_NATIVE_ARCH} CACHE BOOL "" FORCE)
-    # Set either way, so that turning SPECTRO_WHISPER_CUDA off turns CUDA off.
+    # Set either way, so that turning SPECTRO_WHISPER_CUDA or _VULKAN off
+    # turns the back end off.
     # GGML_NATIVE also compiles the CUDA kernels for the build machine's GPU
     # only; without it they are built for a range of GPU generations, which
     # takes longer (CMAKE_CUDA_ARCHITECTURES, if set, chooses instead).
     set(GGML_CUDA              ${SPECTRO_WHISPER_CUDA} CACHE BOOL "" FORCE)
+    set(GGML_VULKAN            ${SPECTRO_WHISPER_VULKAN} CACHE BOOL "" FORCE)
     if(APPLE)
         # Keep the Metal shader library embedded so the binary stays self-contained.
         set(GGML_METAL_EMBED_LIBRARY ON CACHE BOOL "" FORCE)
@@ -362,17 +391,27 @@ if(SPECTRO_WITH_WHISPER)
     FetchContent_MakeAvailable(whisper_cpp)
     set(BUILD_SHARED_LIBS ${_spectro_shared_libs})
     unset(CMAKE_POLICY_DEFAULT_CMP0077)
+    if(SPECTRO_WHISPER_VULKAN)
+        # ggml finds the SPIR-V headers but does not use the target, so it
+        # builds only with them on the compiler's own include path.
+        target_link_libraries(ggml-vulkan PRIVATE SPIRV-Headers::SPIRV-Headers)
+    endif()
     add_library(spectro_whisper INTERFACE)
     target_link_libraries(spectro_whisper INTERFACE whisper)
     set(SPECTRO_HAVE_WHISPER ON)
     if(SPECTRO_WHISPER_CUDA)
         message(STATUS "Speech to text: whisper.cpp (fetched), on NVIDIA GPUs with CUDA ${CUDAToolkit_VERSION}")
+    elseif(SPECTRO_WHISPER_VULKAN)
+        message(STATUS "Speech to text: whisper.cpp (fetched), on GPUs through Vulkan (glslc: ${Vulkan_GLSLC_EXECUTABLE})")
     else()
         message(STATUS "Speech to text: whisper.cpp (fetched)")
     endif()
 else()
     if(SPECTRO_WHISPER_CUDA)
         message(WARNING "SPECTRO_WHISPER_CUDA does nothing without SPECTRO_WITH_WHISPER=ON.")
+    endif()
+    if(SPECTRO_WHISPER_VULKAN)
+        message(WARNING "SPECTRO_WHISPER_VULKAN does nothing without SPECTRO_WITH_WHISPER=ON.")
     endif()
     message(STATUS "Speech to text: none (SPECTRO_WITH_WHISPER=OFF)")
 endif()
