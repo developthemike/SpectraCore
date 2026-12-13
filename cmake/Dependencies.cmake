@@ -40,8 +40,12 @@ set(SPECTRO_IMGUI_SHA256 f7bf6bc76e5d79d40d751096663e6c5d18daf08129dd52e7f7b09e4
 set(SPECTRO_MINIAUDIO_URL "https://github.com/mackron/miniaudio/archive/refs/tags/0.11.26.tar.gz")
 set(SPECTRO_MINIAUDIO_SHA256 838ba55a21c9142adf7b76bdc4351e5cd8b7ae128f46b25ec25f94ae9969c600)
 
-set(SPECTRO_MBELIB_URL "https://github.com/arancormonk/mbelib-neo/archive/refs/tags/v2.6.11.tar.gz")
-set(SPECTRO_MBELIB_SHA256 1eccb0b55699ec017f4d52b081e167f02ce1a5baaa15da5fc5c86c7a60cef88d)
+# The release's source archive, not GitHub's archive of the tag: it carries
+# the PFFFT sources mbelib-neo builds with (third_party/), which it would
+# otherwise download from a GitHub repository that no longer exists.
+set(SPECTRO_MBELIB_URL
+    "https://github.com/arancormonk/mbelib-neo/releases/download/v2.6.11/mbelib-neo-2.6.11-source.tar.gz")
+set(SPECTRO_MBELIB_SHA256 2732737e0cfb8984856dd0fed41c2670f739e95ee78a467a6cc01045a86c2960)
 
 set(SPECTRO_WHISPER_URL "https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v1.9.5.tar.gz")
 set(SPECTRO_WHISPER_SHA256 ff1a9053feb509ff9d7729703355541ae9690073a6b1c40eb692c962e0dc1720)
