@@ -4,7 +4,6 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
-#include <fstream>
 
 #include "util/json.hpp"
 #include "util/units.hpp"
@@ -17,7 +16,6 @@ constexpr double kMhzBelow = 1e6;   // a frequency without a unit below this is 
 constexpr double kLowestHz  = 1e6;  // what a radio here could receive, at the very most
 constexpr double kHighestHz = 10e9;
 constexpr double kSameHz    = 1.0;  // a channel given twice
-constexpr size_t kMaxFileBytes = size_t{4} << 20;
 
 std::string at(const JsonValue& value)
 {
@@ -141,25 +139,9 @@ bool parse_control_channels(std::string_view json, std::vector<double>& hz, std:
 
 bool read_control_channels(const std::string& path, std::vector<double>& hz, std::string& error)
 {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        error = "cannot open " + path;
-        return false;
-    }
     std::string text;
-    text.reserve(4096);
-    char buffer[4096];
-    while (in.read(buffer, sizeof(buffer)) || in.gcount() > 0) {
-        text.append(buffer, static_cast<size_t>(in.gcount()));
-        if (text.size() > kMaxFileBytes) {
-            error = path + " is too large for a list of control channels";
-            return false;
-        }
-    }
-    if (in.bad()) {
-        error = "cannot read " + path;
+    if (!read_settings_file(path, text, error))
         return false;
-    }
     if (!parse_control_channels(text, hz, error)) {
         error = path + ": " + error;
         return false;

@@ -9,6 +9,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -26,6 +27,7 @@
 #include "audio/listener.hpp"
 #include "audio/transcriber.hpp"
 #include "audio/trunk_follower.hpp"
+#include "audio/tuning_schedule.hpp"
 #if SPECTRO_HAVE_AUDIO
 #include "audio/audio_output.hpp"
 #endif
@@ -332,6 +334,33 @@ double follow_clock()
     return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
 }
 
+// The clock on the wall, in seconds since 1970: a schedule's.
+double wall_clock()
+{
+    return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// "2026-12-24 00:20:26", in local time.
+std::string date_and_time(double wall_seconds)
+{
+    const std::tm local = local_time(static_cast<std::time_t>(std::floor(wall_seconds)));
+    char          text[32];
+    std::strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S", &local);
+    return text;
+}
+
+// "5:07:33" or "0:12": a time to wait.
+std::string countdown(double seconds)
+{
+    const long long s = std::max(static_cast<long long>(std::ceil(seconds)), 0LL);
+    char            text[32];
+    if (s >= 3600)
+        std::snprintf(text, sizeof(text), "%lld:%02lld:%02lld", s / 3600, s / 60 % 60, s % 60);
+    else
+        std::snprintf(text, sizeof(text), "%lld:%02lld", s / 60, s % 60);
+    return text;
+}
+
 void glfw_error_callback(int code, const char* description)
 {
     // Wayland reports several harmless "feature not available" conditions here.
@@ -421,12 +450,18 @@ private:
     bool channel_scanning() const { return follower_.hunting(); }
     void start_channel_scan();
     void use_control_channels(const std::vector<double>& listed);
+    bool reachable(double hz, double width) const;
     double control_channels_centre(double hz) const;
     void listen_to(double hz, double search_hz);
     void select_channel(double hz, double search_hz);
     void listen_to_heard(double hz, int phase2_slot = -1);
     void follow_to(const FollowAction& action);
     void set_following(bool on);
+    // The frequencies of --schedule, each tuned to when its time comes.
+    void use_schedule(const std::vector<SchedulePoint>& points);
+    void toggle_schedule();
+    void leave_schedule();
+    void update_schedule();
     [[maybe_unused]] void draw_heard_channels();  // only with audio
     bool choose_channel_at(float window_x, float window_y, bool find_carrier);
     void update_listening();
@@ -592,6 +627,7 @@ private:
     bool                     show_transcript_   = true;
     TrunkFollower            follower_;       // following a P25 system's calls
     size_t                   hunt_tries_ = 0; // control channels tried since one was last heard
+    TuningSchedule           schedule_;       // of --schedule
     std::string              logged_p25p2_[2];  // the P25 Phase 2 call on each slot, as logged
 
     // The audio plot in the listening window
@@ -772,6 +808,9 @@ App::App(const Options& options)
         }
     }
 
+    if (!options_.schedule.empty())
+        use_schedule(options_.schedule);
+
     start_time_      = Clock::now();
     last_frame_time_ = start_time_;
 }
@@ -799,6 +838,7 @@ int App::run()
     GLFWwindow* window = window_.get();
     while (!glfwWindowShouldClose(window) && !quit_requested()) {
         glfwPollEvents();
+        update_schedule();
         frame();
 
         const double elapsed = std::chrono::duration<double>(Clock::now() - start_time_).count();
@@ -1937,10 +1977,12 @@ void App::set_listening(bool on)
 // for signals; Ctrl + click chooses one instead.
 void App::toggle_listening()
 {
-    if (listen_.on)
+    if (listen_.on) {
+        leave_schedule();
         set_listening(false);
-    else
+    } else {
         start_scanning();
+    }
 }
 
 // The S key and the Scan button: scanning off stays on the channel it is on.
@@ -1960,6 +2002,7 @@ void App::start_scanning()
 {
     if (scanning() || channel_scanning())
         return;
+    leave_schedule();
     if (channel_scan_wanted()) {
         start_channel_scan();
         return;
@@ -2013,16 +2056,9 @@ void App::use_control_channels(const std::vector<double>& listed)
 {
     if (listed.empty())
         return;
-    const IqSource&   source = pipeline_.source();
-    const SourceInfo& info   = source.info();
-    const double      fs     = source.sample_rate();
     std::vector<double> usable;
     for (const double hz : listed) {
-        // A radio that cannot be tuned receives only the band it is on.
-        const bool reachable = info.tunable ? hz >= info.frequency_range.min && hz <= info.frequency_range.max
-                                            : std::fabs(hz - source.frequency()) + 0.5 * Listener::kDefaultBandwidth <=
-                                                  0.45 * fs;
-        if (reachable)
+        if (reachable(hz, Listener::kDefaultBandwidth))
             usable.push_back(hz);
         else
             LOG_WARN("--control-channels: %s is out of this radio's reach; left out", format_frequency(hz).c_str());
@@ -2040,6 +2076,16 @@ void App::use_control_channels(const std::vector<double>& listed)
     }
     LOG_INFO("P25: %zu control channel(s) to look for: %s MHz%s", usable.size(), list.c_str(),
              options_.p25_only ? "" : " (scanning goes through them with P25 only)");
+}
+
+// Whether the radio can receive a channel `width` wide at `hz`: one that
+// cannot be tuned receives only the band it is on.
+bool App::reachable(double hz, double width) const
+{
+    const IqSource&   source = pipeline_.source();
+    const SourceInfo& info   = source.info();
+    return info.tunable ? hz >= info.frequency_range.min && hz <= info.frequency_range.max
+                        : std::fabs(hz - source.frequency()) + 0.5 * width <= 0.45 * source.sample_rate();
 }
 
 // A centre frequency for the radio that holds `hz` and every control channel
@@ -2157,16 +2203,103 @@ void App::follow_to(const FollowAction& action)
     }
 }
 
+// The schedule of --schedule: update_schedule() goes by it from now on.
+void App::use_schedule(const std::vector<SchedulePoint>& points)
+{
+    schedule_ = TuningSchedule(points);
+    const auto   lost = [this](const SchedulePoint& p) { return !reachable(p.frequency, listen_bandwidth()); };
+    const auto   out  = std::count_if(points.begin(), points.end(), lost);
+    if (out > 0)
+        LOG_WARN("--schedule: out of this radio's reach: %d of its %zu frequencies", static_cast<int>(out),
+                 points.size());
+    schedule_.start(wall_clock());
+    if (schedule_.on()) {
+        LOG_INFO("Schedule: %zu point(s), from %s to %s local time", points.size(),
+                 date_and_time(points.front().time).c_str(), date_and_time(points.back().time).c_str());
+    } else {
+        LOG_WARN("--schedule: its times have all passed, the last one at %s local time",
+                 date_and_time(points.back().time).c_str());
+        toast("The schedule is over: its times have all passed");
+    }
+}
+
+// The Schedule button.
+void App::toggle_schedule()
+{
+    if (schedule_.on()) {
+        schedule_.stop();
+        toast("Schedule off");
+        return;
+    }
+    schedule_.start(wall_clock());
+    toast(schedule_.on() ? "Schedule on" : "The schedule is over: its times have all passed");
+}
+
+// Choosing another channel, scanning or turning the sound off takes over from
+// a schedule that is under way, which would otherwise undo it at the next of
+// its times.  One that is still to begin does so whatever is heard until then.
+void App::leave_schedule()
+{
+    if (!schedule_.on() || schedule_.reached() == 0)
+        return;
+    schedule_.stop();
+    LOG_INFO("Schedule: off; the Schedule button takes it up again");
+    toast("Schedule off: its button takes it up again");
+}
+
+// Goes to the schedule's frequency when the time for another one has come.
+// Once per turn of the main loop, so while the window is hidden too.
+void App::update_schedule()
+{
+    const bool                  starting = schedule_.reached() == 0;
+    const std::optional<double> hz       = schedule_.update(wall_clock());
+    if (!hz)
+        return;
+    stop_scanning();
+    if (starting) {
+        // Analog FM from here on: DMR only and P25 only would silence it.
+        if (listen_.dmr_only || listen_.p25_only)
+            LOG_INFO("Schedule: DMR only and P25 only are off now, for analog FM");
+        Listener& listener = pipeline_.listener();
+        listen_.bandwidth  = options_.listen_bandwidth;
+        listen_.dmr_only   = false;
+        listen_.p25_only   = false;
+        listener.set_bandwidth(listen_.bandwidth);
+        listener.set_dmr_only(false);
+        listener.set_p25_only(false);
+    }
+    // The radio stays where it is while the channel lies in its band, clear of
+    // the DC spike in the middle; otherwise the channel goes a quarter of the
+    // band above the centre.  There is room there for any Doppler shift, so a
+    // satellite's pass takes one retune at most.
+    const IqSource& source = pipeline_.source();
+    const double    fs     = source.sample_rate();
+    const double    width  = listen_bandwidth();
+    const double    offset = std::fabs(*hz - source.frequency());
+    if (source.info().tunable && (offset + 0.5 * width > 0.45 * fs || offset < std::min(width, 0.2 * fs)))
+        tune_to(*hz - 0.25 * fs);
+    select_channel(*hz, 0.0);
+    LOG_INFO("Schedule: %.5f MHz (%zu of %zu)%s", *hz / 1e6, schedule_.reached(), schedule_.points().size(),
+             schedule_.on() ? "" : ": the last one, staying there");
+    if (starting) {
+        char text[64];
+        std::snprintf(text, sizeof(text), "Schedule: listening to %.5f MHz", *hz / 1e6);
+        toast(text);
+    }
+}
+
 // Selects the channel to listen to and turns the audio on.  With `search_hz`
 // the receiver looks for the carrier that far around `hz` and centres on it.
-// Choosing a channel ends scanning.
+// Choosing a channel ends scanning, and leaves the schedule.
 void App::listen_to(double hz, double search_hz)
 {
+    leave_schedule();
     stop_scanning();
     select_channel(hz, search_hz);
 }
 
-// The same, but scanning (of the control channels) goes on: the follower's.
+// The same, but scanning (of the control channels) and the schedule go on:
+// the follower's and the schedule's own.
 void App::select_channel(double hz, double search_hz)
 {
     listen_.selected  = true;
@@ -2700,6 +2833,18 @@ void App::draw_toolbar()
     ImGui::EndGroup();
 #endif
 
+    // The schedule, if there is one
+    if (!schedule_.points().empty()) {
+        flow.next(button_width("Schedule"));
+        if (toggle_button("Schedule", schedule_.on()))
+            toggle_schedule();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Tune by the schedule (%zu points): to each frequency when its time comes,\n"
+                              "as analog FM, from %s to %s local time",
+                              schedule_.points().size(), date_and_time(schedule_.points().front().time).c_str(),
+                              date_and_time(schedule_.points().back().time).c_str());
+    }
+
     flow.next(button_width("Help"));
     if (toggle_button("Help", view_.show_help))
         view_.show_help = !view_.show_help;
@@ -2734,6 +2879,11 @@ std::vector<StatusItem> App::status_items(bool hidden)
     }
     if (hidden)
         items.push_back({format_frequency(source.frequency()), plain, 6});
+    if (const SchedulePoint* next = schedule_.next()) {
+        std::snprintf(text, sizeof(text), "Schedule: %.4f MHz in %s", next->frequency / 1e6,
+                      countdown(next->time - wall_clock()).c_str());
+        items.push_back({text, plain, 5});
+    }
     if (have_row_) {
         const auto   peak_it  = std::max_element(latest_row_.begin(), latest_row_.end());
         const int    peak_col = static_cast<int>(peak_it - latest_row_.begin());

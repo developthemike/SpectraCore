@@ -52,6 +52,10 @@ settings panel.
 - **Scanning**: or let it find the signals. It stops on each one above a
   threshold, works out whether it is narrowband or wideband FM, stays while it
   is on the air, then moves on to the next.
+- **Schedules**: or tell it where to be when. Given a JSON file of times and
+  frequencies, it tunes to each as its time comes: a pass of the International
+  Space Station, for one, corrected for Doppler shift (see
+  [Schedules](#schedules)).
 - **RTL-SDR dongles** (RTL2832U with an R820T/R828D, E4000, FC0012/13 or
   FC2580 tuner) work too, at up to 3.2 MS/s: `--source rtlsdr`.
 - **Live control** of centre frequency, gain, FFT size (256 to 262 144), window,
@@ -384,6 +388,7 @@ fast as the speech:
 ./build/spectrogram --source rtlsdr --freq 162.475M --listen 162.425M --listen-bw 16k   # NOAA weather radio
 ./build/spectrogram --source rtlsdr --freq 100M --listen 100.3M --listen-bw 200k        # an FM broadcast station
 ./build/spectrogram --source rtlsdr --freq 462M --scan                                   # scan for signals
+./build/spectrogram --source rtlsdr --schedule iss-pass.json                             # follow a satellite's pass
 ./build/spectrogram --file capture.sc16 --rate 20M --freq 2.437G
 ```
 
@@ -401,7 +406,7 @@ option; the most useful ones:
 | `--view 3d\|top\|front`, `--colormap NAME` | Initial view and colours |
 | `--gpu SEL`, `--list-gpus` | Choose the GPU (a discrete GPU is preferred by default) |
 | `--msaa N`, `--no-vsync`, `--x11`, `--wayland` | Rendering and windowing |
-| `--listen HZ`, `--listen-bw HZ` | Play the FM signal at this frequency, in a channel this wide: 5k to 25k is narrowband FM (default 12.5k), 100k to 300k wideband |
+| `--listen HZ`, `--listen-bw HZ` | Play the FM signal at this frequency, in a channel this wide: 5k to 25k is narrowband FM (default 12.5k; with `--schedule` 25k), 100k to 300k wideband |
 | `--deemphasis 75\|50` | Wideband FM de-emphasis in µs: 75 (the Americas, South Korea; default) or 50 (elsewhere) |
 | `--volume PCT`, `--squelch DB` | Audio volume (default 50) and squelch threshold in dBFS (default off) |
 | `--boost DB` | Amplify the audio beyond full volume, by up to 20 dB (default 0); see [Listening to FM](#listening-to-fm) |
@@ -409,6 +414,7 @@ option; the most useful ones:
 | `--dmr-only`, `--p25-only`, `--dmr-hold SEC` | Play only DMR or P25 voice, and scanning, stay only for it; how long to wait on such a channel for a call (default 5 s) |
 | `--follow-calls` | On a P25 control channel, follow each call it grants to its voice channel and back (see [P25](#p25)) |
 | `--control-channels FILE` | P25 control channels to look for, a JSON list: with P25 only, scanning tries each until one is heard, follows its calls, and looks again when it is lost (see [Control channel lists](#control-channel-lists)) |
+| `--schedule FILE` | Frequencies to listen on at given times, a JSON file: tunes to each when its time comes, as analog FM (see [Schedules](#schedules)) |
 | `--transcribe MODEL`, `--transcript-file PATH` | Write out what is said in DMR and P25 calls with this Whisper model, and also append it to a file (see [Transcripts](#transcripts)) |
 | `--headless --duration SEC` | No window: print stream statistics (see below) |
 
@@ -762,12 +768,63 @@ panel), the scanner looks for signals itself:
   ends it and stays on the current channel. Each signal the scanner stops on
   is logged in the terminal.
 
+#### Schedules
+
+With `--schedule` the program tunes itself, to each frequency of a list when
+its time comes. It is made for satellites, whose frequency drifts as they pass
+(Doppler shift): that of the International Space Station by up to 3.5 kHz
+either way at 145.8 MHz.
+
+```sh
+./build/spectrogram --source rtlsdr --schedule iss-pass.json
+```
+
+```json
+{
+  "points": [
+    {"time": "2026-12-24T05:20:26Z", "receive_mhz": 145.8013},
+    {"time": "2026-12-24T05:21:00Z", "receive_mhz": 145.8010}
+  ]
+}
+```
+
+- **The file** is a JSON object with an array `"points"`, in any order. Each
+  has a `"time"`, in UTC and to the second, and the frequency to receive then,
+  `"receive_mhz"`, a number of MHz. Whatever else is in the file is passed
+  over, so what ISSCore's "Export pass" button saves works as it is. The file
+  is read when the program starts, and a mistake in it stops it there, naming
+  the line.
+- **Start it ahead of the first time**: the radio is on the schedule's band
+  from the beginning (unless `--freq` says otherwise), and the toolbar counts
+  down to the next frequency. Until the first one's time there is no sound,
+  or whatever `--listen` or `--scan` asks for. Started later, it goes straight
+  to the frequency of the moment.
+- **Each frequency is kept until the next one's time**, and the last one from
+  then on. The radio itself is retuned only when a channel lies outside the
+  band received, or on the spike in the middle of it.
+- **Analog FM, 25 kHz wide**, which suits ±5 kHz deviation. (Two-way radios
+  call that wide; here it is the widest *narrowband* channel, NFM, to tell it
+  from broadcast stations.) `--listen-bw` or the panel chooses another width.
+  DMR only and P25 only are turned off when the schedule begins.
+- **Taking over**: choosing a channel by hand, scanning or turning the sound
+  off leaves a schedule that is under way. The Schedule button in the toolbar
+  takes it up again, where it should be by then, and also turns it off.
+- **The computer has to stay awake**, with its clock right. The window may be
+  hidden and the monitor off.
+- With a point every 30 s, a pass straight overhead moves by almost 2 kHz from
+  one to the next. That still fits the channel, but makes a soft tick in the
+  sound each time; it is fainter with points a few seconds apart (ISSCore's
+  `--step`).
+- An RTL-SDR's crystal may be further off than the Doppler shift: 1 ppm is
+  146 Hz at 145.8 MHz. Correct it with `--ppm`.
+
 ### Controls
 
 A toolbar along the top holds what is used all the time: the Settings switch,
-the centre frequency and gain, the view, Pause, Listen, Scan, Skip and Help,
-and at its right end the strongest signal, the sample rate, the frame rate and
-any lost samples. The settings panel at the left holds the radio's details,
+the centre frequency and gain, the view, Pause, Listen, Scan, Skip and Help
+(and Schedule, if there is one), and at its right end the schedule's next
+frequency, the strongest signal, the sample rate, the frame rate and any lost
+samples. The settings panel at the left holds the radio's details,
 the spectrum settings, the level scale and the display options; the listening
 panel goes at the right while the sound is on, and the transcript under the
 plot. The plot takes the rest of the window, with room for its labels. Drag a
@@ -913,15 +970,15 @@ src/dsp/      windows, SpectrumEngine (FFT, averaging, rows), FM demodulator (na
               transmitter for the simulator), P25 trunking; AMBE+2 and IMBE vocoder wrapper
 src/audio/    listening: audio thread, audio FIFO, rate matching, sound output, scanner, digital voice
               playout, channels heard, following P25 calls and hunting for their control channel
-              (and the list of them), voice overs and speech to text
+              (and the list of them), schedules of frequencies, voice overs and speech to text
 src/gfx/      Vulkan context and swapchain, renderer, camera, colour maps, PNG writer
 src/ui/       Dear ImGui integration; 3D axes, grid and labels
 src/app/      command line, pipeline wiring, the interactive application, headless mode
 src/util/     lock-free IQ ring buffer, logging, units, small 3D math, a small JSON reader
 shaders/      GLSL, compiled to SPIR-V and embedded in the executable at build time
 tests/        unit tests of the ring buffer, DSP, sources, demodulator, audio path, signal recognition,
-              DMR, P25 Phase 1 and 2, following calls and hunting for control channels, speech to
-              text, JSON, and option parsing
+              DMR, P25 Phase 1 and 2, following calls and hunting for control channels, schedules,
+              speech to text, JSON, and option parsing
 tools/        gen_colormaps.py, which regenerates src/gfx/colormap_data.inc
 cmake/        dependency discovery and shader compilation
 ```
@@ -979,9 +1036,10 @@ Ubuntu 26.04, Mesa 26:
 - **Low frame rate** — pick the faster GPU with `--gpu` (see `--list-gpus`), or
   reduce the work with `--msaa 1`, `--bins 1024` or `--history 256`.
 - **The window stops updating while hidden** — some Wayland setups hold back
-  the frames of windows that are not visible. The radio keeps streaming and the
-  display catches up when the window is shown again; `--no-vsync` or `--x11`
-  usually avoid it. (Pressing Ctrl-C twice in the terminal always quits.)
+  the frames of windows that are not visible. The radio, the sound and a
+  schedule keep going, and the display catches up when the window is shown
+  again; `--no-vsync` or `--x11` usually avoid it. (Pressing Ctrl-C twice in
+  the terminal always quits.)
 - **Nothing to hear** — the listening panel says whether the channel is
   outside the received band or muted by the squelch, and shows its level. An
   FM signal less than about 10 dB above the noise in its channel sounds mostly
@@ -1062,10 +1120,12 @@ Ubuntu 26.04, Mesa 26:
   vocoder could correct - at that spot the signal itself was rough (about
   20 degrees of phase noise per symbol, through the FM demodulator or
   without). Following calls, and hunting for the control channel through a
-  list, were tested with the simulator only. Speech to text
-  was tried on that clear Phase 2 call (see [Speech to text](#speech-to-text)
-  for how the models did) and, end to end, on recorded speech through the
-  AMBE+2 vocoder.
+  list, were tested with the simulator only. Schedules were tried with the
+  simulator, a recording and an RTL-SDR, and with the window hidden or the
+  monitor off in a GNOME Wayland session, but not yet on a satellite. Speech
+  to text was tried on that clear Phase 2 call (see
+  [Speech to text](#speech-to-text) for how the models did) and, end to end,
+  on recorded speech through the AMBE+2 vocoder.
 - Speech to text: DMR and P25 voice only, not analog FM; it is only as good
   as Whisper's hearing of the speech (see [Transcripts](#transcripts)).
 
