@@ -5,12 +5,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
 
 namespace spectro {
 
 namespace {
 
-constexpr int kMaxDepth = 64;  // arrays and objects within each other
+constexpr int    kMaxDepth     = 64;  // arrays and objects within each other
+constexpr size_t kMaxFileBytes = size_t{4} << 20;
 
 bool is_digit(char c) { return c >= '0' && c <= '9'; }
 
@@ -347,6 +349,29 @@ const char* json_type_name(JsonValue::Type type)
 bool parse_json(std::string_view text, JsonValue& value, std::string& error)
 {
     return JsonParser(text).parse(value, error);
+}
+
+bool read_settings_file(const std::string& path, std::string& text, std::string& error)
+{
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        error = "cannot open " + path;
+        return false;
+    }
+    text.clear();
+    char buffer[4096];
+    while (in.read(buffer, sizeof(buffer)) || in.gcount() > 0) {
+        text.append(buffer, static_cast<size_t>(in.gcount()));
+        if (text.size() > kMaxFileBytes) {
+            error = path + " is too large: 4 MB at most";
+            return false;
+        }
+    }
+    if (in.bad()) {
+        error = "cannot read " + path;
+        return false;
+    }
+    return true;
 }
 
 }  // namespace spectro

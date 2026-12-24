@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "audio/tuning_schedule.hpp"
 #include "dsp/spectrum_engine.hpp"
 #include "radio/iq_source.hpp"
 
@@ -48,6 +49,8 @@ struct Options {
     // P25 control channels (Hz) from --control-channels: with P25 only,
     // scanning tries them in turn and follows the calls of the one heard.
     std::vector<double> control_channels;
+    // Frequencies to listen on at given times, from --schedule, by time.
+    std::vector<SchedulePoint> schedule;
 
     // Speech to text of the voice decoded (DMR, P25)
     std::string transcribe_model;               // a Whisper model, ggml .bin; empty = no speech to text
@@ -73,6 +76,10 @@ struct Options {
 // defaults (2.437 GHz, 20 MS/s) are out of its reach.
 inline constexpr double kRtlSdrDefaultFrequency  = 100e6;
 inline constexpr double kRtlSdrDefaultSampleRate = 2.4e6;
+
+// The channel width with --schedule when --listen-bw is not given: analog FM
+// with +/-5 kHz of deviation, as satellites and amateur radio use it.
+inline constexpr double kScheduleBandwidth = 25e3;
 
 inline constexpr double kDefaultVolume = 50.0;  // percent
 

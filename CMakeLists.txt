@@ -136,6 +136,7 @@ add_library(spectro_core STATIC
     src/audio/heard_channels.cpp
     src/audio/trunk_follower.cpp
     src/audio/control_channels.cpp
+    src/audio/tuning_schedule.cpp
     src/audio/voice_overs.cpp
     src/audio/transcriber.cpp
     src/app/options.cpp
@@ -242,6 +243,7 @@ if(SPECTRO_BUILD_TESTS)
         tests/test_p25_phase2.cpp
         tests/test_follow.cpp
         tests/test_control_channels.cpp
+        tests/test_schedule.cpp
         tests/test_transcribe.cpp
         tests/test_platform.cpp)
     target_link_libraries(spectro_tests PRIVATE spectro_core spectro_flags)

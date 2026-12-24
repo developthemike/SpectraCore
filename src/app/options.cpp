@@ -50,10 +50,11 @@ bool parse_int(const std::string& text, int& value, std::string& error, const ch
 
 bool is_power_of_two(int v) { return v > 0 && std::has_single_bit(static_cast<unsigned>(v)); }
 
-// Options whose default depends on the source, so we must know if they were given.
+// Options whose default depends on others, so we must know if they were given.
 struct Given {
-    bool frequency   = false;
-    bool sample_rate = false;
+    bool frequency        = false;
+    bool sample_rate      = false;
+    bool listen_bandwidth = false;
 };
 
 std::vector<Flag> make_flags(Options& o, Given& given)
@@ -74,7 +75,8 @@ std::vector<Flag> make_flags(Options& o, Given& given)
             o.source.kind = v;
             return true;
         });
-    add("--freq", "HZ", "Centre frequency, e.g. 2.437G or 915M (default 2.437G; RTL-SDR: 100M)",
+    add("--freq", "HZ", "Centre frequency, e.g. 2.437G or 915M (default 2.437G; RTL-SDR: 100M; "
+                        "with --schedule: its band)",
         [&o, &given](const std::string& v, std::string& e) {
             given.frequency = true;
             return parse_number(v, o.source.frequency, e, "frequency");
@@ -212,8 +214,10 @@ std::vector<Flag> make_flags(Options& o, Given& given)
             }
             return true;
         });
-    add("--listen-bw", "HZ", "Channel width: 5k to 25k narrowband FM (default 12.5k), 100k to 300k wideband FM",
-        [&o](const std::string& v, std::string& e) {
+    add("--listen-bw", "HZ", "Channel width: 5k to 25k narrowband FM (default 12.5k; with --schedule: 25k), "
+                             "100k to 300k wideband FM",
+        [&o, &given](const std::string& v, std::string& e) {
+            given.listen_bandwidth = true;
             if (!parse_number(v, o.listen_bandwidth, e, "bandwidth"))
                 return false;
             if (!Listener::valid_bandwidth(o.listen_bandwidth)) {
@@ -281,6 +285,9 @@ std::vector<Flag> make_flags(Options& o, Given& given)
             }
             return true;
         });
+    add("--schedule", "FILE", "Frequencies to listen on at given times, a JSON file: tunes to each when its time "
+                              "comes, as analog FM",
+        [&o](const std::string& v, std::string& e) { return read_schedule(v, o.schedule, e); });
     add("--dmr-only", nullptr, "Play only DMR voice; scanning, move on from anything else",
         [&o](const std::string&, std::string&) { o.dmr_only = true; return true; });
     add("--p25-only", nullptr, "Play only P25 voice (Phase 1 and 2); scanning, move on from anything else",
@@ -487,6 +494,15 @@ bool parse_options(int argc, char** argv, Options& options, std::string& error)
         if (!given.sample_rate)
             options.source.sample_rate = kRtlSdrDefaultSampleRate;
     }
+    if (!options.schedule.empty()) {
+        if (!given.listen_bandwidth)
+            options.listen_bandwidth = kScheduleBandwidth;
+        // Start out on the band of the first frequency, a quarter of it below
+        // that: clear of the DC spike in the middle.  (A recording is of the
+        // band it was made on, whatever the schedule says.)
+        if (!given.frequency && options.source.kind != "file")
+            options.source.frequency = options.schedule.front().frequency - 0.25 * options.source.sample_rate;
+    }
     options.source.verbose = options.verbose;
     return true;
 }
@@ -508,6 +524,7 @@ std::string usage_text(const char* program)
         {"--source rtlsdr --freq 98M", "RTL-SDR dongle at 2.4 MS/s"},
         {"--source rtlsdr --freq 446M --listen 446.00625M", "and listen to an FM channel"},
         {"--source rtlsdr --freq 446M --scan", "or scan for signals"},
+        {"--source rtlsdr --schedule iss-pass.json", "or follow a satellite's Doppler shift"},
         {"--source sim", "built-in signal simulator, no hardware needed"},
         {"--file capture.sc16 --rate 20M --freq 2.437G", "play back a recording"},
         {"--headless --duration 10", "stream health check without a window"},
