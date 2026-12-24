@@ -4194,8 +4194,9 @@ void App::build_lines()
 
 void App::frame()
 {
-    // Nothing to draw while minimised (where the window system tells us):
-    // keep the pipeline drained and do not spin.
+    // Nothing to draw while minimised (where the window system tells us) or
+    // hidden (where it holds the frames back): keep the pipeline drained and
+    // do not spin.
     if (glfwGetWindowAttrib(window_.get(), GLFW_ICONIFIED) || !renderer_->begin_frame()) {
         pump_rows();
         std::this_thread::sleep_for(std::chrono::milliseconds(20));

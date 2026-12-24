@@ -77,7 +77,8 @@ public:
 
     // Waits for a free frame slot and a swapchain image, recreating the
     // swapchain if the window changed.  Returns false when nothing can be drawn
-    // right now (window minimised); skip the frame in that case.
+    // right now (window minimised, or hidden and the window system gives no
+    // image to draw into); skip the frame in that case.
     bool begin_frame();
 
     // Appends spectra (dBFS, `columns` values each, oldest first) to the history.

@@ -44,6 +44,11 @@ constexpr float kNormalTilt     = 14.0f;  // how strongly level steps tilt the s
 constexpr float kWallBrightness = 0.62f;
 constexpr float kAmbient        = 0.42f;
 
+// How long to wait for a swapchain image, in nanoseconds: 100 ms.  A window
+// system may hold them back for as long as nobody can see the window - with
+// the monitor off, say - and the program has more to do than to draw.
+constexpr uint64_t kImageTimeout = 100'000'000;
+
 void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout old_layout, VkImageLayout new_layout,
                    VkAccessFlags src_access, VkAccessFlags dst_access, VkPipelineStageFlags src_stage,
                    VkPipelineStageFlags dst_stage)
@@ -657,8 +662,10 @@ bool Renderer::begin_frame()
     vk_check(vkWaitForFences(context_.device, 1, &frame.fence, VK_TRUE, UINT64_MAX), "waiting for a frame");
 
     for (int attempt = 0; attempt < 2; ++attempt) {
-        const VkResult result = vkAcquireNextImageKHR(context_.device, context_.swapchain, UINT64_MAX,
+        const VkResult result = vkAcquireNextImageKHR(context_.device, context_.swapchain, kImageTimeout,
                                                       frame.image_available, VK_NULL_HANDLE, &image_index_);
+        if (result == VK_TIMEOUT || result == VK_NOT_READY)
+            return false;  // hidden
         if (result == VK_ERROR_OUT_OF_DATE_KHR) {
             if (!recreate_swapchain())
                 return false;
